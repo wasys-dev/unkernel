@@ -102,3 +102,31 @@ export { DistroDisk, probeDistro } from "./distro.ts";
 export type { DistroIndex, DistroIndexEntry, DistroInfo, DistroSource } from "./distro.ts";
 export { DEVICE_SPEC_VERSION, isDiskSpec, isNetSpec } from "./devices.ts";
 export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";
+export {
+	UNKERNEL_BACKEND_CAPABILITIES,
+	createKernelWithWasysSwitch,
+	registerUnkernelBackend,
+	type UnkernelBootOptionsLike,
+	type WasysBackendOptions,
+} from "./wasys-backend.ts";
+export {
+	AssetError,
+	AssetResolver,
+	DEFAULT_ASSET_MANIFEST,
+	getBackend,
+	getCoreRegistry,
+	listBackends,
+	registerBackend,
+	resolveBackendName,
+	setDefaultBackend,
+	setGlobalAssetConfig,
+	type AssetDescriptor,
+	type AssetErrorCode,
+	type AssetKind,
+	type AssetManifest,
+	type AssetResolverOptions,
+	type AssetSource,
+	type BackendAdapter,
+	type BackendCapabilities,
+	type BackendName,
+} from "@wasys-dev/core";

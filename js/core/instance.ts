@@ -3,6 +3,7 @@
 // Boot the kernel on this thread and attach to its console, both for an
 // inline VM and inside a kernel worker. The SDK entry is create-kernel.ts.
 
+import type { AssetResolverOptions, BackendName } from "@wasys-dev/core";
 import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
@@ -409,6 +410,10 @@ export interface CreateKernelOptions {
 	consoleRing?: SharedArrayBuffer;
 	/** @internal KernelConfig.flushOutput (the worker's batched "output" messages). */
 	flushOutput?: () => void;
+	/** Execution backend: `"wasys"` (default, standard Linux + wafex), `"unkernel"` (kwemu), or `"auto"`. */
+	backend?: BackendName;
+	/** On-demand GPL asset resolution (custom `baseUrl`, per-asset overrides, `offline` mode). */
+	assets?: AssetResolverOptions;
 }
 
 export interface VsockOption {

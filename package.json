@@ -1,12 +1,12 @@
 {
-  "name": "unkernel",
+  "name": "@wasys-dev/unkernel",
   "version": "0.3.0",
-  "description": "Linux on WebAssembly: boot Alpine, Debian or your own aarch64 Linux userland in Node or the browser",
-  "license": "MIT AND GPL-2.0-only",
+  "description": "Drop-in Unkernel-compatible Linux on WebAssembly SDK backed by standard Linux + wafex (wasys) by default, with optional kwemu backend and on-demand GPL asset loading",
+  "license": "MIT",
   "author": "Pooya Parsa <pooya@pi0.io>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pithings/unkernel.git"
+    "url": "git+https://github.com/wasys-dev/unkernel.git"
   },
   "type": "module",
   "sideEffects": false,
@@ -29,10 +29,6 @@
       "types": "./dist/web.d.mts",
       "default": "./dist/web.mjs"
     },
-    "./unkernel.wasm": "./dist/unkernel.wasm",
-    "./virgl.mjs": "./dist/virgl.mjs",
-    "./virgl.wasm": "./dist/virgl.wasm",
-    "./kwvk-naga.wasm": "./dist/kwvk-naga.wasm",
     "./package.json": "./package.json"
   },
   "types": "./dist/node.d.mts",
@@ -41,15 +37,31 @@
   },
   "files": [
     "dist",
-    "LICENSE",
     "LICENSE-MIT",
-    "THIRD-PARTY.md"
+    "THIRD-PARTY.md",
+    "README.md"
   ],
+  "dependencies": {
+    "@wasys-dev/core": "^0.1.0"
+  },
+  "peerDependencies": {
+    "wasys": ">=0.1.0",
+    "@wasys-dev/unkernel-assets": "*"
+  },
+  "peerDependenciesMeta": {
+    "wasys": {
+      "optional": true
+    },
+    "@wasys-dev/unkernel-assets": {
+      "optional": true
+    }
+  },
   "engines": {
     "node": ">=24.20"
   },
   "scripts": {
     "build": "obuild",
+    "pack:assets": "node scripts/pack-unkernel-assets.mjs",
     "typecheck": "tsc -p .",
     "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",

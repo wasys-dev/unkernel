@@ -52,6 +52,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { defineBuildConfig } from "obuild/config";
 
+const BUNDLE_GPL_ASSETS = process.env.UNKERNEL_BUNDLE_ASSETS === "1";
 const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
@@ -208,6 +209,7 @@ export default defineBuildConfig({
 	],
 	hooks: {
 		async start(ctx) {
+			if (!BUNDLE_GPL_ASSETS) return;
 			const wasm = path.resolve(ctx.pkgDir, WASM);
 			const st = await stat(wasm).catch(() => null);
 			if (!st?.isFile())
@@ -240,10 +242,12 @@ export default defineBuildConfig({
 		},
 		async end(ctx) {
 			const dist = path.join(ctx.pkgDir, "dist");
-			await copyFile(path.resolve(ctx.pkgDir, WASM), path.join(dist, "unkernel.wasm"));
-			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
-			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
-			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			if (BUNDLE_GPL_ASSETS) {
+				await copyFile(path.resolve(ctx.pkgDir, WASM), path.join(dist, "unkernel.wasm"));
+				for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
+				if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
+				else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			}
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];
@@ -263,9 +267,11 @@ export default defineBuildConfig({
 				return { files, bare };
 			};
 			// The web entry must not pull in Node built-ins, directly or through a shared chunk.
+			const ALLOWED_WEB_BARE = new Set(["@wasys-dev/core", "wasys", "wasys/web"]);
 			const web = await reach("web.mjs");
 			for (const [spec, file] of web.bare)
-				throw new Error(`dist/web.mjs imports "${spec}" (via ${file}); the web entry must stay free of Node built-ins and dependencies`);
+				if (!ALLOWED_WEB_BARE.has(spec))
+					throw new Error(`dist/web.mjs imports "${spec}" (via ${file}); the web entry must stay free of Node built-ins and dependencies`);
 			// Each entry carries its own platform's kernel worker inlined as a string and not the
 			// other's, and nothing refers to a worker's source file.
 			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"]) {
@@ -334,7 +340,7 @@ export default defineBuildConfig({
 			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
 				for (const [file] of (await reach(entry)).files)
 					if (GL_FILES.includes(path.basename(file))) throw new Error(`dist/${entry} imports ${file} statically; the GL renderer must load only for createKernel({ gl })`);
-			if (!(await readFile(path.join(dist, "virgl.mjs"), "utf8")).includes(`new URL("virgl.wasm",import.meta.url)`))
+			if (BUNDLE_GPL_ASSETS && !(await readFile(path.join(dist, "virgl.mjs"), "utf8")).includes(`new URL("virgl.wasm",import.meta.url)`))
 				throw new Error("dist/virgl.mjs does not locate virgl.wasm next to itself (gl/wasm/build.sh: an ES module build)");
 			// Every entry links (a broken chunk split shows up as a missing export).
 			for (const entry of ["node.mjs", "web.mjs"]) {

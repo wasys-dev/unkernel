@@ -17,9 +17,13 @@
 // Nothing else imports this module (the CLI uses node/platform.ts), so the
 // URLs below stay relative to dist/node.mjs.
 
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { createKernelOn } from "./core/create-kernel.ts";
 import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
 import { loadBytes as coreLoadBytes, loadKernelModule as coreLoadKernelModule, type BytesSource, type KernelSource, type LoadOptions } from "./core/load.ts";
+import { createKernelWithWasysSwitch, registerUnkernelBackend } from "./core/wasys-backend.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { distroFetcher, type FetchDistroOptions } from "./node/distro-fetch.ts";
 import { nodePlatform } from "./node/platform.ts";
@@ -82,9 +86,22 @@ export const fetchDistro: (name: string, opts?: FetchDistroOptions) => Promise<s
  * and the result is a WorkerKernel (no low-level `kernel`; see
  * WorkerOption for what it does not support yet).
  */
+const hasBundledKernel = (): boolean => {
+	try {
+		return bundledKernelUrl.protocol === "file:" && fs.existsSync(fileURLToPath(bundledKernelUrl));
+	} catch {
+		return false;
+	}
+};
+
+const bootUnkernelNode = (opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> =>
+	createKernelOn(platform, opts);
+
+registerUnkernelBackend(bootUnkernelNode, hasBundledKernel);
+
 export function createKernel(opts: CreateKernelOptions & { worker: true }): Promise<WorkerKernel>;
 export function createKernel(opts?: CreateKernelOptions & { worker?: false }): Promise<KernelInstance>;
 export function createKernel(opts?: CreateKernelOptions & WorkerOption): Promise<KernelHandle>;
 export function createKernel(opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
-	return createKernelOn(platform, opts);
+	return createKernelWithWasysSwitch(bootUnkernelNode, opts, "node", hasBundledKernel);
 }

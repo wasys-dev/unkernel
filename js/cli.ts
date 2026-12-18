@@ -32,6 +32,9 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // js/cli.ts --help` takes 88-98 ms instead of 155-170 (Node 24.22,
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
+import type { BackendName } from "@wasys-dev/core";
+import { createKernelWithWasysSwitch } from "./core/wasys-backend.ts";
+
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
@@ -45,6 +48,7 @@ const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
+       [--backend wasys|unkernel|auto] [--asset-base-url URL] [--offline]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
@@ -718,13 +722,22 @@ try {
 		distro,
 		profile,
 		onTailscale,
+		backend: opt("backend") as BackendName | undefined,
+		assets:
+			opt("asset-base-url") || flag("offline")
+				? {
+						...(opt("asset-base-url") ? { baseUrl: opt("asset-base-url") } : {}),
+						...(flag("offline") ? { offline: true } : {}),
+					}
+				: undefined,
 	};
-	vm = worker ? await createKernelOn(nodePlatform(bundledKernelUrl), {
+	const bootCliUnkernel = (bootOpts: Record<string, unknown>) => createKernelOn(nodePlatform(bundledKernelUrl), bootOpts);
+	vm = worker ? await createKernelWithWasysSwitch(bootCliUnkernel, {
 		...common, worker: true, disks: diskSpecsOut, net: netSpec,
 		shared: workerTransport === "messages" ? false : workerTransport === "shared" ? true : undefined,
 		transferRestore: true,
-	})
-		: await createKernelOn(nodePlatform(bundledKernelUrl), { ...common, disks, net: net ?? netSpec });
+	}, "node")
+		: await createKernelWithWasysSwitch(bootCliUnkernel, { ...common, disks, net: net ?? netSpec }, "node");
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });

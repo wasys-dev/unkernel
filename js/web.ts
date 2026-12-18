@@ -19,6 +19,7 @@
 
 import { createKernelOn } from "./core/create-kernel.ts";
 import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
+import { createKernelWithWasysSwitch, registerUnkernelBackend } from "./core/wasys-backend.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { webPlatform } from "./web/platform.ts";
 
@@ -91,9 +92,14 @@ const platform = webPlatform(bundledKernelUrl, { module: bundledGlUrl, wasm: bun
  * the result is a WorkerKernel (experimental; disks and the network as
  * specs, see WorkerOption).
  */
+const bootUnkernelWeb = (opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> =>
+	createKernelOn(platform, opts);
+
+registerUnkernelBackend(bootUnkernelWeb, () => false);
+
 export function createKernel(opts: CreateKernelOptions & { worker: true }): Promise<WorkerKernel>;
 export function createKernel(opts?: CreateKernelOptions & { worker?: false }): Promise<KernelInstance>;
 export function createKernel(opts?: CreateKernelOptions & WorkerOption): Promise<KernelHandle>;
 export function createKernel(opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
-	return createKernelOn(platform, opts);
+	return createKernelWithWasysSwitch(bootUnkernelWeb, opts, "web", () => false);
 }
