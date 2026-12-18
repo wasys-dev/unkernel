@@ -90,4 +90,33 @@ export * from "./core/wasi-exec.ts";
 export * from "./core/wasi-program.ts";
 export * from "./core/ws.ts";
 export * from "./core/zero-scan.ts";
-export { decodeOverlay, encodeOverlay, isReadOnlyDisk } from "./core/block.ts";
+export {
+	BlockHost,
+	DIRECT_COUNTER_WORDS,
+	DirectBlocks,
+	F_ANY_CPU,
+	IRQ_BLOCK,
+	MAX_DEVS,
+	SUBMIT_DEFER,
+	decodeOverlay,
+	encodeOverlay,
+	gather,
+	isReadOnlyDisk,
+	scatter,
+	type DirectDisk,
+	type DirectReadSpec,
+	type DirectReader,
+} from "./core/block.ts";
+export {
+	DNS_FORWARD_MS,
+	UDP_IDLE_MS,
+	UDP_QUEUE,
+	type NetDatagramEvents,
+	type NetDatagramSocket,
+} from "./core/net.ts";
+export {
+	distroSpecOf,
+	openDisks,
+	openDistro,
+	readOnlySpec,
+} from "./core/distro.ts";
