@@ -28,6 +28,7 @@ export * from "./core/shm.ts";
 export * from "./core/simd.ts";
 export * from "./core/sound.ts";
 export * from "./core/sound-ring.ts";
+export * from "./core/tty.ts";
 export * from "./core/usb.ts";
 export * from "./core/va.ts";
 export * from "./core/vk.ts";
