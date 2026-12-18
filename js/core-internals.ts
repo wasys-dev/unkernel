@@ -85,6 +85,7 @@ export type {
 	VkShaderTranslator,
 } from "./core/vk-host.ts";
 export { loadVkShader, type VkShaderVarying } from "./core/vk-shader.ts";
+export * from "./core/wasi-exec.ts";
 export * from "./core/wasi-program.ts";
 export * from "./core/ws.ts";
 export * from "./core/zero-scan.ts";

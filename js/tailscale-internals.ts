@@ -17,3 +17,4 @@ export * from "./core/tailscale/h2.ts";
 export * from "./core/tailscale/peers.ts";
 export * from "./core/tailscale/wireguard.ts";
 export * from "./core/tailscale/client.ts";
+export type { TailscaleSpec } from "./core/devices.ts";
