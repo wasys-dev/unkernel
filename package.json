@@ -33,6 +33,22 @@
       "types": "./dist/core/index.d.mts",
       "default": "./dist/core/index.mjs"
     },
+    "./core/internals": {
+      "types": "./dist/core-internals.d.mts",
+      "default": "./dist/core-internals.mjs"
+    },
+    "./tailscale": {
+      "types": "./dist/tailscale-internals.d.mts",
+      "default": "./dist/tailscale-internals.mjs"
+    },
+    "./node/internals": {
+      "types": "./dist/node-internals.d.mts",
+      "default": "./dist/node-internals.mjs"
+    },
+    "./web/internals": {
+      "types": "./dist/web-internals.d.mts",
+      "default": "./dist/web-internals.mjs"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/node.d.mts",
@@ -65,6 +81,7 @@
   },
   "scripts": {
     "build": "obuild",
+    "build:tsc": "node scripts/build-tsc.mjs",
     "pack:assets": "node scripts/pack-unkernel-assets.mjs",
     "typecheck": "tsc -p .",
     "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",

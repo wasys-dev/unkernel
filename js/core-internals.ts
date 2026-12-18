@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// Additive pure-MIT internal barrel for downstream SDKs (`wasys`) to reuse Unkernel's
+// peripheral modules directly without duplicating source files.
+// Tailscale internals stay in ./tailscale-internals.ts to preserve dynamic chunking.
+
+export * from "./core/index.ts";
+export * from "./core/9p.ts";
+export * from "./core/bluetooth.ts";
+export * from "./core/camera.ts";
+export * from "./core/camera-chunks.ts";
+export * from "./core/commands.ts";
+export * from "./core/console-ring.ts";
+export { ERRNO } from "./core/fs.ts";
+export * from "./core/gl.ts";
+export * from "./core/gl-gpu.ts";
+export * from "./core/kpatch.ts";
+export * from "./core/kremap.ts";
+export * from "./core/memfs.ts";
+export * from "./core/mounts.ts";
+export * from "./core/net-checksum.ts";
+export * from "./core/net-policy.ts";
+export * from "./core/net-tunnel.ts";
+export * from "./core/opfs-disk.ts";
+export * from "./core/output.ts";
+export * from "./core/profile.ts";
+export * from "./core/serial.ts";
+export * from "./core/shm.ts";
+export * from "./core/simd.ts";
+export * from "./core/sound.ts";
+export * from "./core/sound-ring.ts";
+export * from "./core/usb.ts";
+export * from "./core/va.ts";
+export * from "./core/vk.ts";
+export * from "./core/va-av1.ts";
+export * from "./core/va-codec.ts";
+export * from "./core/va-enc.ts";
+export * from "./core/va-h264.ts";
+export * from "./core/va-hevc.ts";
+export * from "./core/va-vp9.ts";
+export * from "./core/virtio.ts";
+export * from "./core/virtio-gpu.ts";
+export * from "./core/vk-exec.ts";
+export * from "./core/vk-formats.ts";
+export {
+	alignDown,
+	alignUp,
+	BU,
+	computeVariant,
+	Conn,
+	dkey,
+	DRM_FORMATS,
+	DT,
+	effectiveExt,
+	firstLine,
+	fragmentInputs,
+	isWhole,
+	newStats,
+	noGpu,
+	pipelineVariant,
+	pruneDeadBindings,
+	readTexture,
+	relinkVertexOutputs,
+	SS,
+	TU,
+	UNUSED,
+	VK_ERROR_FEATURE_NOT_PRESENT,
+	VK_FEATURES,
+	VK_MAX_FRAME,
+	VK_MAX_OBJECTS,
+	VK_SUBGROUP_SIZE,
+	vkDeviceDescriptor,
+	VkDeviceLost,
+	VkRenderer,
+	VkResultError,
+	frame as vkFrame,
+} from "./core/vk-host.ts";
+export type {
+	VariantDyn,
+	VkConnection,
+	VkPresentInfo,
+	VkRendererOptions,
+	VkShaderBinding,
+	VkShaderOpts,
+	VkShaderResult,
+	VkShaderTranslator,
+} from "./core/vk-host.ts";
+export { loadVkShader, type VkShaderVarying } from "./core/vk-shader.ts";
+export * from "./core/wasi-program.ts";
+export * from "./core/ws.ts";
+export * from "./core/zero-scan.ts";
+export { decodeOverlay, encodeOverlay, isReadOnlyDisk } from "./core/block.ts";

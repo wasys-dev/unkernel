@@ -203,7 +203,16 @@ export default defineBuildConfig({
 	entries: [
 		{
 			type: "bundle",
-			input: ["./js/node.ts", "./js/web.ts", "./js/cli.ts", "./js/core/index.ts"],
+			input: [
+				"./js/node.ts",
+				"./js/web.ts",
+				"./js/cli.ts",
+				"./js/core/index.ts",
+				"./js/core-internals.ts",
+				"./js/tailscale-internals.ts",
+				"./js/node-internals.ts",
+				"./js/web-internals.ts",
+			],
 			license: false, // no bundled dependencies
 		},
 	],
