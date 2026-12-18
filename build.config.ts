@@ -203,7 +203,7 @@ export default defineBuildConfig({
 	entries: [
 		{
 			type: "bundle",
-			input: ["./js/node.ts", "./js/web.ts", "./js/cli.ts"],
+			input: ["./js/node.ts", "./js/web.ts", "./js/cli.ts", "./js/core/index.ts"],
 			license: false, // no bundled dependencies
 		},
 	],

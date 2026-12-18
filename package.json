@@ -29,6 +29,10 @@
       "types": "./dist/web.d.mts",
       "default": "./dist/web.mjs"
     },
+    "./core": {
+      "types": "./dist/core/index.d.mts",
+      "default": "./dist/core/index.mjs"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/node.d.mts",
