@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import test from "node:test";
 
 import {
 	AssetError,
+	AssetResolver,
+	applyOnDemandUnkernelAssetOptions,
 	getBackend,
 	getCoreRegistry,
 	resolveBackendName,
+	type CreateKernelOptions,
 } from "../js/core/index.ts";
 import { createKernel } from "../js/node.ts";
 
@@ -63,6 +67,41 @@ test("backend: 'unkernel' resolves unkernel.wasm via AssetResolver (offline bloc
 	assert.deepEqual(fetched, ["https://self-hosted.example.com/unkernel/v0.3.0/unkernel.wasm"]);
 });
 
+test("applyOnDemandUnkernelAssetOptions populates virgl.mjs, virgl.wasm, and kwvk-naga.wasm URLs", async () => {
+	const resolver = new AssetResolver({
+		baseUrl: "https://cdn.example.org/unkernel/v0.3.0",
+		assets: {
+			"unkernel-kernel": MINIMAL_WASM,
+		},
+	});
+	const resolved = await applyOnDemandUnkernelAssetOptions<CreateKernelOptions>(
+		{
+			gl: true,
+			vk: true,
+		},
+		resolver,
+		false,
+	);
+	assert.ok((resolved as { kernel?: unknown }).kernel instanceof WebAssembly.Module);
+	assert.deepEqual((resolved as { gl?: unknown }).gl, {
+		module: "https://cdn.example.org/unkernel/v0.3.0/virgl.mjs",
+		wasm: "https://cdn.example.org/unkernel/v0.3.0/virgl.wasm",
+	});
+	assert.deepEqual((resolved as { vk?: unknown }).vk, {
+		shaderWasm: "https://cdn.example.org/unkernel/v0.3.0/kwvk-naga.wasm",
+	});
+});
+
+test("CLI --backend=unkernel --offline handles missing bundled unkernel.wasm via AssetResolver (not raw ENOENT)", () => {
+	const res = spawnSync(
+		"node",
+		["js/cli.ts", "--backend=unkernel", "--offline", "--distro", "none"],
+		{ encoding: "utf8" },
+	);
+	assert.notEqual(res.status, 0);
+	assert.match(res.stderr, /Offline mode blocks remote fetch|AssetError/);
+});
+
 test("pack-unkernel-assets.mjs --dry-run produces pure-GPL asset manifest", () => {
 	const out = execFileSync("node", ["scripts/pack-unkernel-assets.mjs", "--dry-run"], {
 		encoding: "utf8",
@@ -71,3 +110,31 @@ test("pack-unkernel-assets.mjs --dry-run produces pure-GPL asset manifest", () =
 	assert.equal(parsed.dryRun, true);
 	assert.equal(parsed.manifest.packageName, "@wasys-dev/unkernel-assets");
 });
+
+const REAL_UNKERNEL_WASM = "/tmp/unkernel-bench/node_modules/unkernel/dist/unkernel.wasm";
+test(
+	"live boot smoke test: @wasys-dev/unkernel backend:'unkernel' boots real unkernel.wasm via on-demand asset path",
+	{ skip: !fs.existsSync(REAL_UNKERNEL_WASM) },
+	async () => {
+		const vm = await createKernel({
+			backend: "unkernel",
+			assets: {
+				assets: {
+					"unkernel-kernel": REAL_UNKERNEL_WASM,
+				},
+			},
+		});
+		let out = "";
+		let sent = false;
+		vm.onOutput((b) => {
+			out += Buffer.from(b).toString("utf8");
+			if (!sent && out.includes("~ # ")) {
+				sent = true;
+				vm.write("echo WASYS_DUAL_OK; poweroff\n");
+			}
+		});
+		const exit = await vm.exited;
+		assert.equal(exit.code, 0);
+		assert.match(out, /WASYS_DUAL_OK/);
+	},
+);

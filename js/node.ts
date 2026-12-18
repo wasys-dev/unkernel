@@ -19,6 +19,7 @@
 
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createNodeAssetResolver } from "@wasys-dev/core/node";
 
 import { createKernelOn } from "./core/create-kernel.ts";
 import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
@@ -97,11 +98,19 @@ const hasBundledKernel = (): boolean => {
 const bootUnkernelNode = (opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> =>
 	createKernelOn(platform, opts);
 
-registerUnkernelBackend(bootUnkernelNode, hasBundledKernel);
+const nodeAssetResolver = (assetOpts?: CreateKernelOptions["assets"]) => {
+	const readFn = platform.readFile;
+	return createNodeAssetResolver({
+		readFile: readFn ? async (src) => readFn(src) : undefined,
+		...assetOpts,
+	});
+};
+
+registerUnkernelBackend(bootUnkernelNode, hasBundledKernel, nodeAssetResolver);
 
 export function createKernel(opts: CreateKernelOptions & { worker: true }): Promise<WorkerKernel>;
 export function createKernel(opts?: CreateKernelOptions & { worker?: false }): Promise<KernelInstance>;
 export function createKernel(opts?: CreateKernelOptions & WorkerOption): Promise<KernelHandle>;
 export function createKernel(opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
-	return createKernelWithWasysSwitch(bootUnkernelNode, opts, "node", hasBundledKernel);
+	return createKernelWithWasysSwitch(bootUnkernelNode, opts, "node", hasBundledKernel, nodeAssetResolver);
 }

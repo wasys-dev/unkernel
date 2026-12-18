@@ -32,11 +32,56 @@ export interface UnkernelBootOptionsLike extends WasysBackendOptions {
 	signal?: AbortSignal;
 }
 
+export type AssetResolverFactory = (opts?: AssetResolverOptions) => AssetResolver;
+
+/**
+ * Populate on-demand GPL asset URLs/modules (`unkernel.wasm`, `virgl.mjs`, `virgl.wasm`, `kwvk-naga.wasm`)
+ * when bundled files are absent or `opts.assets` is explicitly configured.
+ */
+export async function applyOnDemandUnkernelAssetOptions<TOpts extends UnkernelBootOptionsLike>(
+	opts: TOpts,
+	resolver: AssetResolver,
+	bundledPresent = false,
+): Promise<TOpts> {
+	let effective = { ...opts } as Record<string, unknown>;
+	const shouldResolve = !bundledPresent || opts.assets !== undefined;
+
+	if (!effective.kernel && shouldResolve) {
+		effective.kernel = await resolver.resolveWasmModule("unkernel-kernel");
+	}
+
+	if (effective.gl && shouldResolve) {
+		const glObj = typeof effective.gl === "object" && effective.gl !== null
+			? { ...(effective.gl as Record<string, unknown>) }
+			: {};
+		if (!glObj.renderer && !glObj.module) {
+			glObj.module = resolver.resolveUrl("virgl-js");
+		}
+		if (!glObj.renderer && !glObj.wasm) {
+			glObj.wasm = resolver.resolveUrl("virgl-wasm");
+		}
+		effective.gl = glObj;
+	}
+
+	if (effective.vk && shouldResolve) {
+		const vkObj = typeof effective.vk === "object" && effective.vk !== null
+			? { ...(effective.vk as Record<string, unknown>) }
+			: {};
+		if (!vkObj.shaderWasm) {
+			vkObj.shaderWasm = resolver.resolveUrl("naga-wasm");
+		}
+		effective.vk = vkObj;
+	}
+
+	return effective as TOpts;
+}
+
 let registeredUnkernel = false;
 
 export function registerUnkernelBackend<TOpts extends UnkernelBootOptionsLike, THandle>(
 	unkernelBootFn: (opts: TOpts) => Promise<THandle>,
 	hasBundledKernelFn?: () => boolean,
+	createAssetResolver?: AssetResolverFactory,
 ): BackendAdapter<TOpts, THandle> {
 	const existing = getBackend<TOpts, THandle>("unkernel");
 	if (existing && registeredUnkernel) {
@@ -49,13 +94,11 @@ export function registerUnkernelBackend<TOpts extends UnkernelBootOptionsLike, T
 		license: "MIT",
 		capabilities: UNKERNEL_BACKEND_CAPABILITIES,
 		createKernel: async (_platform, opts = {} as TOpts) => {
-			let effectiveOpts = opts;
 			const bundledPresent = hasBundledKernelFn ? hasBundledKernelFn() : false;
-			if (!(effectiveOpts as { kernel?: unknown }).kernel && (!bundledPresent || effectiveOpts.assets)) {
-				const resolver = new AssetResolver(effectiveOpts.assets);
-				const mod = await resolver.resolveWasmModule("unkernel-kernel");
-				effectiveOpts = { ...effectiveOpts, kernel: mod };
-			}
+			const resolver = createAssetResolver
+				? createAssetResolver(opts.assets)
+				: new AssetResolver(opts.assets);
+			const effectiveOpts = await applyOnDemandUnkernelAssetOptions(opts, resolver, bundledPresent);
 			return unkernelBootFn(effectiveOpts);
 		},
 	});
@@ -77,8 +120,9 @@ export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOpti
 	opts: TOpts = {} as TOpts,
 	env: "node" | "web",
 	hasBundledKernelFn?: () => boolean,
+	createAssetResolver?: AssetResolverFactory,
 ): Promise<THandle> {
-	registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn);
+	registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn, createAssetResolver);
 	const requested = resolveBackendName(opts.backend);
 
 	if (requested === "wasys" || requested === "auto") {

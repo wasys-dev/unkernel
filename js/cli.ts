@@ -32,7 +32,8 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // js/cli.ts --help` takes 88-98 ms instead of 155-170 (Node 24.22,
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
-import type { BackendName } from "@wasys-dev/core";
+import { resolveBackendName, type BackendName } from "@wasys-dev/core";
+import { createNodeAssetResolver } from "@wasys-dev/core/node";
 import { createKernelWithWasysSwitch } from "./core/wasys-backend.ts";
 
 const {
@@ -326,6 +327,12 @@ const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
 	return i >= 0 ? args[i + 1] : def;
 };
+const optEq = (name: string, def?: string): string | undefined => {
+	const prefix = `--${name}=`;
+	const eq = args.find((a) => a.startsWith(prefix));
+	if (eq !== undefined) return eq.slice(prefix.length);
+	return opt(name, def);
+};
 const flag = (name: string) => args.includes(`--${name}`);
 
 const positional = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
@@ -390,11 +397,32 @@ if (workerTransport && workerTransport !== "shared" && workerTransport !== "mess
 	process.exit(1);
 }
 
+const selectedBackend = resolveBackendName(optEq("backend") as BackendName | undefined);
+const assetBaseUrl = optEq("asset-base-url");
+const offlineMode = flag("offline");
+const cliAssetOpts =
+	assetBaseUrl || offlineMode
+		? {
+				...(assetBaseUrl ? { baseUrl: assetBaseUrl } : {}),
+				...(offlineMode ? { offline: true } : {}),
+			}
+		: undefined;
+const hasBundledKernel = () => existsSync(kernelPath);
+const cliAssetResolver = (extra?: Parameters<typeof createNodeAssetResolver>[0]) =>
+	createNodeAssetResolver({ ...cliAssetOpts, ...extra });
+
 const t0 = performance.now();
 let module: WebAssembly.Module;
 let kernelHasErofs = false;
 try {
-	let bytes: Uint8Array = readFileSync(kernelPath);
+	let bytes: Uint8Array;
+	if (!kernelOpt && !existsSync(kernelPath)) {
+		const assetKind = selectedBackend === "unkernel" ? "unkernel-kernel" : "wasys-kernel";
+		const resolved = await cliAssetResolver().resolveBytes(assetKind);
+		bytes = resolved.bytes;
+	} else {
+		bytes = readFileSync(kernelPath);
+	}
 	// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
 	if (smpCpus > 1) {
 		const tp = performance.now();
@@ -722,22 +750,16 @@ try {
 		distro,
 		profile,
 		onTailscale,
-		backend: opt("backend") as BackendName | undefined,
-		assets:
-			opt("asset-base-url") || flag("offline")
-				? {
-						...(opt("asset-base-url") ? { baseUrl: opt("asset-base-url") } : {}),
-						...(flag("offline") ? { offline: true } : {}),
-					}
-				: undefined,
+		backend: selectedBackend,
+		assets: cliAssetOpts,
 	};
 	const bootCliUnkernel = (bootOpts: Record<string, unknown>) => createKernelOn(nodePlatform(bundledKernelUrl), bootOpts);
 	vm = worker ? await createKernelWithWasysSwitch(bootCliUnkernel, {
 		...common, worker: true, disks: diskSpecsOut, net: netSpec,
 		shared: workerTransport === "messages" ? false : workerTransport === "shared" ? true : undefined,
 		transferRestore: true,
-	}, "node")
-		: await createKernelWithWasysSwitch(bootCliUnkernel, { ...common, disks, net: net ?? netSpec }, "node");
+	}, "node", hasBundledKernel, cliAssetResolver)
+		: await createKernelWithWasysSwitch(bootCliUnkernel, { ...common, disks, net: net ?? netSpec }, "node", hasBundledKernel, cliAssetResolver);
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });

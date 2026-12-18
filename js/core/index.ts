@@ -104,8 +104,10 @@ export { DEVICE_SPEC_VERSION, isDiskSpec, isNetSpec } from "./devices.ts";
 export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";
 export {
 	UNKERNEL_BACKEND_CAPABILITIES,
+	applyOnDemandUnkernelAssetOptions,
 	createKernelWithWasysSwitch,
 	registerUnkernelBackend,
+	type AssetResolverFactory,
 	type UnkernelBootOptionsLike,
 	type WasysBackendOptions,
 } from "./wasys-backend.ts";
