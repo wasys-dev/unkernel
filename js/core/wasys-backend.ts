@@ -115,6 +115,23 @@ async function tryAutoRegisterWasys(env: "node" | "web"): Promise<boolean> {
 	}
 }
 
+function isUnkernelAbiModule(kernel: unknown): boolean {
+	if (
+		typeof WebAssembly === "undefined" ||
+		typeof WebAssembly.Module !== "function" ||
+		!(kernel instanceof WebAssembly.Module)
+	) {
+		return false;
+	}
+	try {
+		return WebAssembly.Module.exports(kernel).some(
+			(exp) => exp.name === "kw_resume" || exp.name === "wasm_host_irqs",
+		);
+	} catch {
+		return false;
+	}
+}
+
 export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOptionsLike, THandle>(
 	unkernelBootFn: (opts: TOpts) => Promise<THandle>,
 	opts: TOpts = {} as TOpts,
@@ -123,7 +140,11 @@ export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOpti
 	createAssetResolver?: AssetResolverFactory,
 ): Promise<THandle> {
 	registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn, createAssetResolver);
-	const requested = resolveBackendName(opts.backend);
+	const envBackend = typeof process !== "undefined" ? process.env?.WASYS_BACKEND?.trim() : undefined;
+	const requested =
+		!opts.backend && !envBackend && isUnkernelAbiModule((opts as { kernel?: unknown }).kernel)
+			? "unkernel"
+			: resolveBackendName(opts.backend);
 
 	if (requested === "wasys" || requested === "auto") {
 		await tryAutoRegisterWasys(env);
