@@ -120,3 +120,73 @@ export {
 	openDistro,
 	readOnlySpec,
 } from "./core/distro.ts";
+export {
+	ConsoleOrder,
+	runCpu,
+	type CpuBlocker,
+	type CpuEndpoint,
+	type CpuHooks,
+	type CpuInit,
+	type CpuMessage,
+	type CpuPort,
+} from "./core/cpu.ts";
+export {
+	buildDisks,
+	buildNet,
+	closeDisk,
+	coreDevices,
+	diskState,
+	extendDevices,
+	startTailscale,
+	type DeviceContext,
+	type DeviceRegistry,
+} from "./core/devices.ts";
+export {
+	newSharedControl,
+	SharedFrames,
+	SharedOwner,
+	SharedServer,
+	applyEvdev,
+	type SharedServerTarget,
+} from "./core/worker-shared.ts";
+export {
+	SYN_REPORT,
+	type InputSnapshot,
+} from "./core/input.ts";
+export {
+	VSOCK_OP_CREDIT_REQUEST,
+	VSOCK_OP_CREDIT_UPDATE,
+	VSOCK_OP_REQUEST,
+	VSOCK_OP_RESPONSE,
+	VSOCK_OP_RST,
+	VSOCK_OP_RW,
+	VSOCK_OP_SHUTDOWN,
+	VSOCK_SHUTDOWN_RCV,
+	VSOCK_SHUTDOWN_SEND,
+	VSOCK_TYPE_STREAM,
+	saveVsockConnection,
+	type VsockConnSnapshot,
+	type VsockSnapshot,
+} from "./core/vsock.ts";
+export {
+	SHARED_SNAPSHOT_BYTES,
+	awakeTimeout,
+	copySnapshotMemory,
+	newSnapshotMemory,
+	receivedSnapshot,
+	restoreSnapshotMemory,
+	sentSnapshot,
+	snapshotTransfer,
+} from "./core/snapshot.ts";
+export * from "./core/worker-devices.ts";
+export {
+	EXIT_PANIC,
+	STACK_DROPPED,
+	WasiHost,
+	dropStack,
+	never,
+	nowNs,
+	stackDropped,
+	yieldToEventLoop,
+	type WasiHostOptions,
+} from "./core/wasi.ts";
