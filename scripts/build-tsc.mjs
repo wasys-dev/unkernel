@@ -23,3 +23,8 @@ for (const [mjs, jsTarget, dmts, dtsTarget] of wrappers) {
 	fs.writeFileSync(path.join(root, mjs), `export * from "${jsTarget}";\n`);
 	fs.writeFileSync(path.join(root, dmts), `export * from "${dtsTarget}";\n`);
 }
+
+// Executable bin shim matching package.json "bin": { "unkernel": "./dist/cli.mjs" }.
+const cliShim = path.join(root, "dist/cli.mjs");
+fs.writeFileSync(cliShim, "#!/usr/bin/env node\nimport \"./cli.js\";\n");
+fs.chmodSync(cliShim, 0o755);
