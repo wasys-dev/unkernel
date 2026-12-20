@@ -28,6 +28,26 @@ explains the design.
   <img alt="Linux programs run on kwemu, an aarch64 CPU linked into the Linux kernel, built together into unkernel.wasm, which talks to the JavaScript SDK" src="assets/architecture.svg" width="760">
 </p>
 
+## `@wasys-dev/unkernel` (Pure-MIT DAG & Backend Switching)
+
+This fork is published as **`@wasys-dev/unkernel`** (MIT) in a 3-package acyclic DAG with zero embedded GPL binaries in the published `dist/` tarballs:
+
+- **DAG:** `wasys` → `@wasys-dev/unkernel` → `@wasys-dev/core` (and `wasys` → `@wasys-dev/core`).
+- **Entry contracts:**
+  - `import { createKernel } from "@wasys-dev/unkernel"` or `import { createKernel } from "wasys/unkernel"` — drop-in Unkernel API, defaulting to the `wasys` backend (standard Linux `vmlinux.wasm` + `wafex`), with explicit `backend: "unkernel"` (`kwemu` + `unkernel.wasm`) switching.
+  - `import { createKernel } from "wasys"` (`wasys/node`, `wasys/web`, `wasys/core`) — full `wasys` SDK.
+- **Default architecture:** `x86_64` by default, with explicit `{ arch: "arm64" }` override parity (both `fetchDistro()` and OCI pulls).
+- **On-demand GPL asset loading:** `vmlinux.wasm`, `unkernel.wasm`, `virgl.mjs`, `virgl.wasm`, and `kwvk-naga.wasm` are resolved on demand via `@wasys-dev/core` `AssetResolver` (default CDN, self-hosted `baseUrl` override, `offline: true`, and SHA-256 verification).
+
+```ts
+import { createKernel } from "@wasys-dev/unkernel"; // or "wasys/unkernel"
+
+const vm = await createKernel({
+  backend: "wasys", // default; or "unkernel" for kwemu
+  assets: { baseUrl: "https://assets.example.com/wasys/" }, // or { offline: true }
+});
+```
+
 ## ⚡ Performance
 
 Much of what makes a system feel slow lives in the kernel: starting
