@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -138,3 +139,29 @@ test(
 		assert.match(out, /WASYS_DUAL_OK/);
 	},
 );
+
+test("dist/cli.mjs bin shim exists, is executable, and responds cleanly to --help", () => {
+	const cliMjs = path.resolve("dist/cli.mjs");
+	assert.ok(fs.existsSync(cliMjs), "dist/cli.mjs shim must exist after build:tsc");
+	const st = fs.statSync(cliMjs);
+	assert.ok((st.mode & 0o111) !== 0, "dist/cli.mjs must be executable");
+	const out = execFileSync(process.execPath, [cliMjs, "--help"], { encoding: "utf8" });
+	assert.match(out, /usage/i);
+});
+
+test("default arch stays x86_64 with explicit arm64 override through the wasys backend switch", async () => {
+	const binaryMod = await import("../../wasys/dist/core/binary.js");
+	assert.equal(binaryMod.normalizeDistroArch(undefined), "x86_64");
+	assert.equal(binaryMod.normalizeDistroArch("arm64"), "arm64");
+	assert.equal(binaryMod.normalizeDistroArch("aarch64"), "arm64");
+	assert.equal(resolveBackendName(undefined), "wasys");
+});
+
+test("@wasys-dev/unkernel/web imports cleanly with zero static node:* imports and exposes createKernel", async () => {
+	const webDist = path.resolve("dist/web.js");
+	assert.ok(fs.existsSync(webDist), "dist/web.js must exist after build:tsc");
+	const src = fs.readFileSync(webDist, "utf8");
+	assert.doesNotMatch(src, /(?:from|import)\s*["']node:/, "dist/web.js must not statically import node:*");
+	const webMod = await import("../dist/web.mjs");
+	assert.equal(typeof webMod.createKernel, "function");
+});
