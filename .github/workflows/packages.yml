@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: MIT
+name: SDK compatibility
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sdk-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 89b29d84948223fc5259b8942b580512a48e7f52
+          path: wasys
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: wasys/package-lock.json
+      - name: Install locked build tools
+        run: npm ci --prefix wasys --ignore-scripts --no-audit --no-fund
+      - name: Pack, install offline and check both public entry points
+        run: bash wasys/integration/check-packages.sh "$PWD/unkernel" "$RUNNER_TEMP/packages"
+      - name: Run SDK regressions against this source tree
+        working-directory: unkernel
+        run: |
+          ln -s "$GITHUB_WORKSPACE/wasys/node_modules" node_modules
+          node --test --test-concurrency=2 test/jit.test.ts test/tty.test.ts test/block.test.ts test/distro-fetch.test.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-validation-${{ github.sha }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          retention-days: 7
+
+  pr-gate:
+    if: always()
+    needs: [packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the exact set of required jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = json.loads(os.environ['RESULTS'])
+          enabled = set(results)
+          failed = enabled - set(results)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              for key in ('SOURCE', 'BASE', 'GITHUB_SHA'):
+                  print(f"- {key} `{os.getenv(key)}`", file=out)
+              for name, job in results.items():
+                  expected = 'success' if name in enabled else 'skipped'
+                  print(f"- {name} {job['result']} (expected {expected})", file=out)
+                  if job['result'] != expected:
+                      failed.add(name)
+          if failed:
+              raise SystemExit(f"Unexpected job results: {sorted(failed)}")
+          PY
