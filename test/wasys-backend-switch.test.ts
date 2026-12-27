@@ -176,3 +176,58 @@ test("@wasys-dev/unkernel/web imports cleanly with zero static node:* imports an
 	const webMod = await import("../dist/web.mjs");
 	assert.equal(typeof webMod.createKernel, "function");
 });
+
+test("snapshot imports distinguish required fetches and speculative branch requests", async () => {
+	const { createSnapshotImports } = await import("../js/trackb/snapshot-compiler.mjs");
+	const memory = new WebAssembly.Memory({ initial: 2 });
+	const ram = new Uint8Array(memory.buffer);
+	const pc = 0x400000n;
+	const target = pc + 8192n;
+	let staged = false;
+	let fail = false;
+	let clears = 0;
+	const bridge = createSnapshotImports({
+		stageBranchPage(base: bigint, page: Uint8Array) {
+			assert.equal(base, target);
+			assert.equal(page.byteLength, 4096);
+			assert.equal(page[0], 42);
+			staged = true;
+		},
+		clearBranchPage() {
+			staged = false;
+			++clears;
+		},
+		compile(addr: bigint, bytes: Uint8Array, count: number, pages: number, options: { branchPage: boolean }) {
+			assert.equal(pages, 2);
+			if (count === 1) {
+				assert.equal(options.branchPage, false);
+				return { needPage: addr + BigInt(bytes.length) };
+			}
+			if (options.branchPage && !staged) return { needBranchPage: target };
+			if (fail) throw Error("test compile failure");
+			return { block: new Uint8Array(24), telemetry: { decoded: staged ? 3 : 1 } };
+		},
+	}, () => memory);
+	// These offsets are passed as i64 even for the memory32 kernel.
+	const first = () => bridge.compile_snapshot(pc, 0n, 4096, 9000n, 16384n, 128, 64);
+	const retry = (base: bigint, flags: number, cap = 128) =>
+		bridge.compile_snapshot_2page(pc, 0n, 4096, base, 4096n, 4096, 9000n, 16384n, cap, 64, flags);
+	ram[4096] = 42;
+	assert.equal(first(), 5);
+	assert.equal(bridge.get_requested_branch_page(), target);
+	assert.equal(bridge.get_requested_branch_page(), 0n);
+	assert.equal(retry(target + 1n, 0x01000000), 0);
+	assert.equal(retry(target, 0x01000000, 1), 0);
+	assert.equal(staged, false);
+	assert.equal(retry(target, 0x01000000), 24);
+	assert.equal(new DataView(memory.buffer).getUint32(9000, true), 3);
+	assert.equal(staged, false);
+	assert.equal(retry(0n, 0), 24);
+	assert.equal(new DataView(memory.buffer).getUint32(9000, true), 1);
+	fail = true;
+	assert.throws(() => retry(target, 0x01000000), /test compile failure/);
+	assert.equal(clears, 3);
+	assert.equal(staged, false);
+	assert.equal(bridge.compile_snapshot(pc + 4095n, 0n, 1, 9000n, 16384n, 128, 1), -1);
+	assert.equal(bridge.get_requested_branch_page(), 0n);
+});

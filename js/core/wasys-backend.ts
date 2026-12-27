@@ -225,23 +225,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			mode0_enabled: () => 1,
 			direct_chaining_mode: () => 3,
 			multiblock_enabled: () => 3,
-			take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
-			compile_snapshot: (pc: bigint, ptr: number, length: number, countPtr: number, output: number, capacity: number, maxInstructions: number) => {
-				if (!memory) return 0;
-				const guestBytes = new Uint8Array(memory.buffer, u32(ptr), u32(length)).slice();
-				const compiled = compiler.compile(pc, guestBytes, Math.min(64, Number(maxInstructions)), memory.buffer.byteLength / 65536, {
-					multiblock: true,
-					hoistFastMem: true,
-					inlineTlb: false,
-					tailChaining: true,
-					mem32Table32: true,
-				});
-				if (compiled.needPage !== undefined) return -1;
-				if (compiled.block.length > u32(capacity)) return 0;
-				new Uint8Array(memory.buffer, u32(output), compiled.block.length).set(compiled.block);
-				new DataView(memory.buffer).setUint32(u32(countPtr), compiled.telemetry.decoded, true);
-				return compiled.block.length;
-			},
+			...snapshotCompilerMod.createSnapshotImports(compiler, () => memory),
 			...hostRuntime.imports.wafex,
 		};
 		prevExtra?.(imports, kernel);

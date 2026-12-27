@@ -76,7 +76,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   assert(!hasMemory || dispatch);
   let markers, accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
-    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, busy=false, closed=false, requests=0;
+    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=false, busy=false, closed=false, requests=0;
   const operations = new Set();
   assert(typeof compilerMem32 === 'boolean');
   const memory = compilerMem32
@@ -191,7 +191,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         put(a,pc);
         const mode = (hasMemory?2:+dispatch) | (wantTailChain?0x100:0) | (wantMem32?0x200:0) |
           (wantHoistFastMem?0x400:0) | (wantElideBudget?0x800:0) | (wantMultiblock?0x1000:0) | (wantInlineTlb?0x2000:0) | (wantCompat32?0x4000:0) |
-          (!trackOperations?0x8000:0);
+          (!trackOperations?0x8000:0) | (wantBranchPage?0x01000000:0);
         [count,pages,input.length,mode].forEach((v,i)=>view().setUint32(a+8+4*i,v,true));
         bytes(a+24,input.length).set(input);
       },
@@ -217,7 +217,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const api = {
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
-      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32}={}) {
+      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage=false}={}) {
       assert(!closed && !busy);
       assert(typeof tailChaining === 'boolean');
       assert(typeof callMem32 === 'boolean');
@@ -225,6 +225,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       assert(typeof callElideBudget === 'boolean');
       assert(typeof callMultiblock === 'boolean');
       assert(typeof callInlineTlb === 'boolean');
+      assert(typeof branchPage === 'boolean');
+      assert(!branchPage || (callMultiblock && typeof e.WafexBranchPageControl === 'function'));
       assert(typeof callCompat32 === 'boolean');
       assert(!callInlineTlb || callHoist, 'inlineTlb (0x2000) requires hoistFastMem (0x0400)');
       assert(!(callElideBudget && callMultiblock),
@@ -242,7 +244,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 256);
       assert(Number.isSafeInteger(memoryPages) && memoryPages > 0 && memoryPages <= 262144);
       pc=address; input=snapshot; count=limit; pages=memoryPages; wantTailChain=tailChaining;
-      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32;
+      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=branchPage;
       operations.clear();
       markers=[];
       accessPositions=[];
@@ -254,7 +256,11 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       let inWasm = true;
       try {
         const status=e.WafexCompileSnapshot();
-        if (status===0 || status===4) inWasm = false;
+        if (status===0 || status===4 || status===5) inWasm = false;
+        if (status===5) {
+          assert(wantBranchPage && !result);
+          return {needBranchPage:e.WafexBranchPageControl(0,0n,0)};
+        }
         if (status===4) {
           assert(dispatch && remaining<15 && input.length===remaining && !result && !operations.size);
           return {needPage:address+BigInt(remaining)};
@@ -270,7 +276,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
             result.telemetry.operations=Array.from(operations);
           }
           if (hasMemory) {
-            assert.equal(markers.length,result.telemetry.decoded);
+            // Linear marker positions do not describe non-contiguous branch targets.
+            if (!wantBranchPage) assert.equal(markers.length,result.telemetry.decoded);
             if (!generalExternal && (accessPositions[1]===0 || operations.has('MemSet') || operations.has('MemCpy') ||
                 operations.has('Break') || operations.has('Div') || operations.has('UDiv') ||
                 operations.has('WasmCheckAlignment') || operations.has('WasmX87Wait') ||
@@ -313,6 +320,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       } finally {
         busy=false;
         wantTailChain=false;
+        wantBranchPage=false;
         input=result=undefined;
       }
     },
@@ -322,6 +330,17 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         closed=true;
         e.WafexCloseCompiler();
       }
+    },
+    stageBranchPage(base, page) {
+      assert(!closed && !busy && typeof e.WafexBranchPageControl === 'function');
+      assert(typeof base === 'bigint' && base > 0n && base < (1n<<47n) && !(base & 4095n));
+      assert(page instanceof Uint8Array && page.length === 4096);
+      const ptr = Number(e.WafexBranchPageControl(1, base, page.length));
+      assert(ptr > 0, 'compiler rejected the second branch page');
+      bytes(ptr, page.length).set(page);
+    },
+    clearBranchPage() {
+      if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
     },
     getLastDecodedBytes() {
       if (closed || typeof e.WafexGetLastDecodedBytes !== 'function') return 0;
@@ -334,4 +353,64 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     api.compile(0x400000n, new Uint8Array([0x90]), 1, 1);
   }
   return api;
+}
+
+// Keep the two kinds of page request separate. A straddling instruction
+// requires another fetch (-1). Tracing a branch target is speculative (5):
+// only the dispatcher may resolve it and decide whether it can be cached.
+export function createSnapshotImports(compiler, getMemory, {traceBranches=true}={}) {
+  // The memory32 artifact retains i64 pointer parameters in its host ABI.
+  const offset = value => typeof value === 'bigint' ? Number(value) : value >>> 0;
+  const branchFlag = 0x01000000;
+  const options = {
+    multiblock: true, hoistFastMem: true, inlineTlb: false,
+    tailChaining: true, mem32Table32: true,
+  };
+  let requested = 0n;
+  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage) {
+    const bytes = new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
+    const result = compiler.compile(pc, bytes, Math.min(64, offset(limit)),
+      mem.buffer.byteLength / 65536, {...options, branchPage});
+    if (result.needPage !== undefined) return -1;
+    if (result.needBranchPage !== undefined) {
+      requested = result.needBranchPage;
+      return 5;
+    }
+    if (result.block.length > offset(capacity)) return 0;
+    new Uint8Array(mem.buffer, offset(output), result.block.length).set(result.block);
+    new DataView(mem.buffer).setUint32(offset(countPtr), result.telemetry.decoded, true);
+    return result.block.length;
+  }
+  return {
+    take_consumed_bytes: () => compiler.getLastDecodedBytes(),
+    get_requested_branch_page() {
+      const page = requested;
+      requested = 0n;
+      return page;
+    },
+    compile_snapshot(pc, ptr, length, countPtr, output, capacity, limit) {
+      requested = 0n;
+      const mem = getMemory();
+      if (!mem) return 0;
+      return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, traceBranches && limit > 1);
+    },
+    compile_snapshot_2page(pc, ptr, length, pageBase, pagePtr, pageLen, countPtr, output, capacity, limit, flags) {
+      requested = 0n;
+      const mem = getMemory();
+      if (!mem) return 0;
+      const stage = (Number(flags) & branchFlag) !== 0;
+      if (!stage) {
+        // The dispatcher declined page 2. Do not recursively request it again.
+        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, false);
+      }
+      if (Number(pageLen) !== 4096 || pageBase <= 0n || pageBase >= (1n<<47n) || (pageBase & 4095n)) return 0;
+      try {
+        // The staging buffer can overlap the output region.
+        compiler.stageBranchPage(pageBase, new Uint8Array(mem.buffer, offset(pagePtr), Number(pageLen)).slice());
+        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, true);
+      } finally {
+        compiler.clearBranchPage();
+      }
+    },
+  };
 }
