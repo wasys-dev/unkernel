@@ -7,8 +7,12 @@ assert.equal = (actual, expected, msg) => {
   if (!Object.is(actual, expected)) throw new Error(msg || `Expected ${String(actual)} === ${String(expected)}`);
 };
 function randomFillSync(target) {
+  // Web Crypto disallows views over the compiler's SharedArrayBuffer.
+  const scratch = new Uint8Array(Math.min(65536, target.byteLength));
   for (let off = 0; off < target.byteLength; off += 65536) {
-    globalThis.crypto.getRandomValues(target.subarray(off, Math.min(off + 65536, target.byteLength)));
+    const chunk = scratch.subarray(0, target.byteLength - off);
+    globalThis.crypto.getRandomValues(chunk);
+    target.set(chunk, off);
   }
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
@@ -38,8 +42,8 @@ const registerIR = new Set([
   'CondJump', 'ExitFunction', 'WasmSyscall', 'Not', 'Bfe', 'Xor', 'CarryInvert'
 ]);
 
-export function compileSnapshot(module, pc, input, count, pages, {dispatch=false}={}) {
-  const compiler = createSnapshotCompiler(module, {dispatch});
+export async function compileSnapshot(module, pc, input, count, pages, {dispatch=false}={}) {
+  const compiler = await createSnapshotCompiler(module, {dispatch});
   try {
     return compiler.compile(pc, input, count, pages);
   } finally {
@@ -47,7 +51,7 @@ export function compileSnapshot(module, pc, input, count, pages, {dispatch=false
   }
 }
 
-export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
+export async function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
     memoryProvider=externalMM?'external':'none',sharedMemory=false,
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
     hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,
@@ -84,12 +88,20 @@ export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
   const put = (p,v) => view().setBigUint64(p,BigInt(v),true);
   let thread = 0n, result, received = false;
   const mappings = new Map();
+  const decoder = new TextDecoder();
+  function diagnostic(data) {
+    if (typeof process !== 'undefined' && process.stderr?.write) {
+      process.stderr.write(data.slice());
+    } else {
+      console.error(decoder.decode(data.slice()));
+    }
+  }
   function syscall(number,...args) {
     const [a,b,c,d,e] = args.map(Number);
     switch (Number(number)) {
       case 113: {
         assert.equal(a,1); // CLOCK_MONOTONIC
-        const ns=process.hrtime.bigint();
+        const ns=BigInt(Math.floor(performance.now()*1e6));
         put(b,ns/1000000000n);
         put(b+8,ns%1000000000n);
         return 0n;
@@ -100,7 +112,7 @@ export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
         for(let i=0;i<c;i++){
           const p=view().getBigUint64(b+16*i,true);
           const n=view().getBigUint64(b+16*i+8,true);
-          process.stderr.write(Buffer.from(bytes(p,n)));
+          diagnostic(bytes(p,n));
           total+=Number(n);
         }
         return BigInt(total);
@@ -134,7 +146,7 @@ export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
       }
       case 64: {
         assert(a===1 || a===2);
-        process.stderr.write(Buffer.from(bytes(b,c)));
+        diagnostic(bytes(b,c));
         return BigInt(c);
       }
       // Optional compiler probes (access, affinity, prctl, mprotect, madvise).
@@ -150,7 +162,7 @@ export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
       },
       operation(ptr,len) {
         if (!trackOperations) return;
-        const name = Buffer.from(bytes(ptr,len)).toString();
+        const name = decoder.decode(bytes(ptr,len).slice());
         if (hasMemory && memoryIR.has(name)) {
           const position=markers.length-1;
           if (!generalExternal) {
@@ -185,13 +197,15 @@ export function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
       },
       result(ptr,len,decoded,blocks,ops,reads) {
         assert(received && !result);
-        result = {block:Buffer.from(bytes(ptr,len)),telemetry:{decoded,blocks,ops,reads,postRA:true}};
+        result = {block:bytes(ptr,len).slice(),telemetry:{decoded,blocks,ops,reads,postRA:true}};
       }
     }};
   for (const {module:ns,name,kind} of WebAssembly.Module.imports(module)) {
     if (kind==='function') (imports[ns]??={})[name]??=()=>{throw Error('unexpected import '+ns+'.'+name)};
   }
-  const e=new WebAssembly.Instance(module,imports).exports;
+  // Browser main threads limit synchronous instantiation of large modules.
+  // Only startup is async. Every call from the kernel into compile() stays synchronous.
+  const {exports: e}=await WebAssembly.instantiate(module,imports);
   // Match musl's wasm crt_arch startup but leave main/exit to the one-shot
   // executable. The reactor remains alive until close().
   const args=view().getBigUint64(Number(e.__wasm_process_args.value),true);
