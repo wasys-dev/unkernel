@@ -24,7 +24,15 @@ export const UNKERNEL_BACKEND_CAPABILITIES: BackendCapabilities = {
 	snapshot: true,
 };
 
+/** Explicit trusted module pair for single-CPU x86-64. No implicit asset substitution. */
+export interface WafexRuntime {
+	kernel: WebAssembly.Module;
+	compiler: WebAssembly.Module;
+	mode: "jit" | "memo" | "hybrid";
+}
+
 export interface WasysBackendOptions {
+	wafexRuntime?: WafexRuntime;
 	/** Target guest architecture: "x86_64" (default Track B) or "arm64" (legacy kwemu). */
 	arch?: "x86_64" | "arm64";
 	/** Execution backend: "unkernel" (default in standalone SDK), "wasys" (if explicitly registered), or "auto". */
@@ -174,22 +182,25 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	const request = opts.assets?.fetch ?? globalThis.fetch;
 	const signal = opts.signal ?? opts.assets?.signal;
 	const optsRec = opts as Record<string, unknown>;
+	const pair = opts.wafexRuntime;
 	const [kernelBytes, initrdBytes, compilerBytes] = await Promise.all([
-		fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.kernel32), TRACK_B_PINNED_ASSETS.kernel32.sha256, "x86_64/hybrid/kernel32.wasm", "unkernel-kernel", offline, signal, request),
+		pair?.kernel ?? fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.kernel32), TRACK_B_PINNED_ASSETS.kernel32.sha256, "x86_64/hybrid/kernel32.wasm", "unkernel-kernel", offline, signal, request),
 		optsRec.initrd !== undefined
 			? Promise.resolve(null)
 			: fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.initrd), TRACK_B_PINNED_ASSETS.initrd.sha256, "x86_64/initramfs-alpine-rc.cpio", "unkernel-kernel", offline, signal, request),
-		loadWafexCompilerBytes(assetUrl(TRACK_B_PINNED_ASSETS.compiler), offline, signal, request),
+		pair?.compiler ?? loadWafexCompilerBytes(assetUrl(TRACK_B_PINNED_ASSETS.compiler), offline, signal, request),
 	]);
 
 	const [kernelMod, compilerMod, snapshotCompilerMod, snapshotBlockMod, slotHostMod] = await Promise.all([
-		WebAssembly.compile(kernelBytes),
-		WebAssembly.compile(compilerBytes),
+		kernelBytes instanceof WebAssembly.Module ? kernelBytes : WebAssembly.compile(kernelBytes),
+		compilerBytes instanceof WebAssembly.Module ? compilerBytes : WebAssembly.compile(compilerBytes),
 		import("../trackb/snapshot-compiler.mjs" as string),
 		import("../trackb/snapshot-block.mjs" as string),
 		import("../trackb/slot_host.mjs" as string),
 	]);
 
+	const policy = pair ? await import("../trackb/execution.mjs" as string) : null;
+	if (pair) policy.checkRuntime(kernelMod, compilerMod, pair.mode);
 	let memory: WebAssembly.Memory | null = null;
 	let kernelRef: { exports?: Record<string, unknown> } | null = null;
 	const hostRuntime = await slotHostMod.createWafexHostRuntime(() => kernelRef, {
@@ -212,6 +223,9 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		mem32Table32: true,
 	});
 
+	const execution = pair ? policy.createExecution(pair.mode, compiler,
+		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports) : null;
+	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {
 		const envMod = (imports.env ??= {});
@@ -225,12 +239,13 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			mode0_enabled: () => 1,
 			direct_chaining_mode: () => 3,
 			multiblock_enabled: () => 3,
-			...snapshotCompilerMod.createSnapshotImports(compiler, () => memory),
+			...compileImports,
 			...hostRuntime.imports.wafex,
 		};
 		prevExtra?.(imports, kernel);
 	};
 
+	let finalCounters: unknown;
 	let finalized = false;
 	let finalizeError: Error | null = null;
 	let compilerClosedClean = false;
@@ -243,6 +258,10 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		finalized = true;
 		const errors: string[] = [];
 		const exps = kernelRef?.exports as Record<string, (...a: unknown[]) => unknown> | undefined;
+		if (execution) {
+			try { finalCounters = execution.snapshot(); }
+			catch (error) { errors.push("execution statistics: " + String(error)); }
+		}
 		try {
 			if (typeof exps?.kwfex_abi10_backend_shutdown === "function") {
 				const shutdownRc = Number(exps.kwfex_abi10_backend_shutdown());
@@ -296,6 +315,9 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		} as TOpts;
 		const vm = await unkernelBootFn(effectiveOpts);
 		const rec = vm as unknown as Record<string, unknown>;
+		if (execution) Object.defineProperty(rec, "executionStats", {
+			get: () => finalized ? finalCounters : execution.snapshot(),
+		});
 		Object.defineProperty(rec, "compilerClosedClean", {
 			configurable: true,
 			enumerable: true,
@@ -367,6 +389,13 @@ export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOpti
 	hasBundledKernelFn?: () => boolean,
 	createAssetResolver?: AssetResolverFactory,
 ): Promise<THandle> {
+	if (opts.wafexRuntime !== undefined) {
+		const config = opts as Record<string, unknown>;
+		if (!opts.wafexRuntime || !(opts.wafexRuntime.kernel instanceof WebAssembly.Module)
+			|| !(opts.wafexRuntime.compiler instanceof WebAssembly.Module)
+			|| config.kernel !== undefined || (opts.arch ?? "x86_64") !== "x86_64"
+			|| (config.cpus ?? 1) !== 1) throw new TypeError("Expected one x86-64 CPU and a matched wafex module pair");
+	}
 	const localAdapter = registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn, createAssetResolver);
 	const envBackend = typeof process !== "undefined" ? process.env?.WASYS_BACKEND?.trim() : undefined;
 	const requested = !opts.backend && !envBackend ? "unkernel" : resolveBackendName(opts.backend);

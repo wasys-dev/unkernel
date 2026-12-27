@@ -416,6 +416,8 @@ export interface CreateKernelOptions {
 	flushOutput?: () => void;
 	/** Execution backend: `"wasys"` (default, standard Linux + wafex), `"unkernel"` (kwemu), or `"auto"`. */
 	backend?: BackendName;
+	/** Use caller-supplied, trusted x86-64 modules in place of the pinned pair. */
+	wafexRuntime?: import("./wasys-backend.ts").WafexRuntime;
 	/** On-demand GPL asset resolution (custom `baseUrl`, per-asset overrides, `offline` mode). */
 	assets?: AssetResolverOptions;
 }
