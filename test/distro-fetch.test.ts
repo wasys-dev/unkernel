@@ -20,7 +20,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { DistroFetchError, RELEASE_REPO, defaultCacheDir, fetchDistroFrom, type FetchDistroProgress } from "../js/node/distro-fetch.ts";
 
-const VERSION = "0.0.0-test";
+const VERSION = "0.1.0";
 const GITHUB = `https://github.com/${RELEASE_REPO}/releases/download/v${VERSION}/`;
 
 for (const k of ["UNKERNEL_RELEASE_URL", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME"]) delete process.env[k];
@@ -33,7 +33,7 @@ fs.mkdirSync(process.env.TMPDIR);
 // An installed package: package.json, no kernel/build.sh.
 const pkg = path.join(tmp, "pkg");
 fs.mkdirSync(pkg);
-fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "unkernel", version: VERSION }));
+fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@wasys-dev/unkernel", version: "0.3.0-alpha.1" }));
 
 /** A release directory served over HTTP, counting requests by path. */
 class Release {

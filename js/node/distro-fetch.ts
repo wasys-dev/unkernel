@@ -4,7 +4,7 @@
 // local file path that createKernel({ distro }) takes. In a source
 // checkout it is the build's vendor/build/distro/<name>.erofs and nothing
 // is downloaded; in an installed package it is downloaded once from the
-// GitHub release of the package's version into a cache directory, checked
+// GitHub release of the paired operating system into a cache directory, checked
 // against that release's distros.json (size and SHA-256) on the way in.
 //
 // A versioned release (tag v<version>) never changes, so once its
@@ -22,10 +22,11 @@
 // Nothing here runs unless called: the SDK itself never goes to the network
 // for a distro.
 //
-// The package root (for package.json's version and the checkout's
+// The package root (for the checkout's
 // vendor/build/distro) is passed in by the entry (node.ts, cli.ts), so that
 // `new URL(..., import.meta.url)` stays in the entry module.
 
+import { releaseRepo, releaseTag } from "../core/wasys-release.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, accessSync, constants, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -34,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import type { DistroIndex, DistroIndexEntry } from "../core/distro.ts";
 
 /** The GitHub repository whose releases carry the distro images. */
-export const RELEASE_REPO = "pithings/unkernel";
+export const RELEASE_REPO = releaseRepo;
 
 /** What fetchDistro() is doing, for a progress display. */
 export interface FetchDistroProgress {
@@ -61,8 +62,8 @@ export interface FetchDistroOptions {
 	/**
 	 * The release directory holding distros.json and the images, as a URL
 	 * (ending in "/" or not). Default: $UNKERNEL_RELEASE_URL, else
-	 * https://github.com/pithings/unkernel/releases/download/v<version>/ for
-	 * the package's version. Its distros.json is read on every call (falling
+	 * https://github.com/wasys-dev/wasys/releases/download/<release tag>/ for
+	 * the paired system release. Its distros.json is read on every call (falling
 	 * back to the cached copy), since such a location can change; the
 	 * versioned release's is read once.
 	 */
@@ -132,13 +133,6 @@ function writable(dir: string): boolean {
 			if ((e as NodeJS.ErrnoException).code !== "ENOENT" || path.dirname(d) === d) return false;
 		}
 	}
-}
-
-/** The package's version (package.json next to the package root). */
-function packageVersion(root: string): string {
-	const v = (JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { version?: unknown }).version;
-	if (typeof v !== "string") throw new DistroFetchError(`no version in ${path.join(root, "package.json")}`);
-	return v;
 }
 
 const sha256File = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -237,7 +231,7 @@ export async function fetchDistroFrom(root: string, name: string, opts: FetchDis
 	if (base) {
 		tag = `url-${createHash("sha256").update(base.replace(/\/*$/, "/")).digest("hex").slice(0, 12)}`;
 	} else {
-		tag = `v${packageVersion(root)}`;
+		tag = releaseTag;
 		base = `https://github.com/${RELEASE_REPO}/releases/download/${tag}/`;
 	}
 	base = base.replace(/\/*$/, "/");

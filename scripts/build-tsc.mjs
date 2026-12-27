@@ -21,8 +21,11 @@ const wrappers = [
 
 for (const [mjs, jsTarget, dmts, dtsTarget] of wrappers) {
 	fs.writeFileSync(path.join(root, mjs), `export * from "${jsTarget}";\n`);
-	fs.writeFileSync(path.join(root, dmts), `export * from "${dtsTarget}";\n`);
+	fs.writeFileSync(path.join(root, dmts), `export * from "${jsTarget}";\n`);
 }
+
+// These MIT host modules are JavaScript sources and are not emitted by tsc.
+fs.cpSync(path.join(root, "js/trackb"), path.join(root, "dist/trackb"), { recursive: true });
 
 // Executable bin shim matching package.json "bin": { "unkernel": "./dist/cli.mjs" }.
 const cliShim = path.join(root, "dist/cli.mjs");

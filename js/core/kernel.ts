@@ -138,6 +138,8 @@ export interface KernelStats {
 export interface KernelConfig {
 	/** Compiled vmlinux (wasm64) or vmlinux32.wasm (lowered), or a bundle of either. */
 	module: WebAssembly.Module;
+	/** Optional per-instance Wasm import augmentation hook (e.g., Track B wafex host runtime). */
+	extraImports?: (imports: Record<string, Record<string, unknown>>, kernel: Kernel) => void;
 	/** Memory type to import; default: moduleIsMemory64(module). */
 	memory64?: boolean;
 	/** Default 2048. */
@@ -1348,6 +1350,8 @@ export class Kernel {
 			unkernel,
 			wasi_snapshot_preview1: this.wasi.imports(),
 		};
+
+		this.opts.extraImports?.(imports, this);
 
 		// Any other import is a kernel bug (undefined symbol); fail loudly.
 		const missing: string[] = [];

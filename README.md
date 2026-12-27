@@ -28,24 +28,21 @@ explains the design.
   <img alt="Linux programs run on kwemu, an aarch64 CPU linked into the Linux kernel, built together into unkernel.wasm, which talks to the JavaScript SDK" src="assets/architecture.svg" width="760">
 </p>
 
-## `@wasys-dev/unkernel` (Pure-MIT DAG & Backend Switching)
+## `@wasys-dev/unkernel` (Pure-MIT DAG & On-Demand Asset Loading)
 
-This fork is published as **`@wasys-dev/unkernel`** (MIT) in a 3-package acyclic DAG with zero embedded GPL binaries in the published `dist/` tarballs:
+This fork is staged as **`@wasys-dev/unkernel@0.3.0-alpha.1`** (MIT) in a 3-package acyclic DAG with zero embedded GPL binaries in the published `dist/` tarballs:
 
-- **DAG:** `wasys` → `@wasys-dev/unkernel` → `@wasys-dev/core` (and `wasys` → `@wasys-dev/core`).
-- **Entry contracts:**
-  - `import { createKernel } from "@wasys-dev/unkernel"` or `import { createKernel } from "wasys/unkernel"` — drop-in Unkernel API, defaulting to the `wasys` backend (standard Linux `vmlinux.wasm` + `wafex`), with explicit `backend: "unkernel"` (`kwemu` + `unkernel.wasm`) switching.
-  - `import { createKernel } from "wasys"` (`wasys/node`, `wasys/web`, `wasys/core`) — full `wasys` SDK.
-- **Default architecture:** `x86_64` by default, with explicit `{ arch: "arm64" }` override parity (both `fetchDistro()` and OCI pulls).
-- **On-demand GPL asset loading:** `vmlinux.wasm`, `unkernel.wasm`, `virgl.mjs`, `virgl.wasm`, and `kwvk-naga.wasm` are resolved on demand via `@wasys-dev/core` `AssetResolver` (default CDN, self-hosted `baseUrl` override, `offline: true`, and SHA-256 verification).
+- **DAG:** `wasys/unkernel` → `@wasys-dev/unkernel` → `@wasys-dev/core` (zero circular peer, zero reverse import).
+- **Entry contracts (identical `===` function references):**
+  - `import { createKernel, fetchDistro } from "wasys/unkernel"` — thin re-export of `@wasys-dev/unkernel` (root `wasys` entrypoint and CLI are intentionally excluded in `v0.1.0`).
+  - `import { createKernel, fetchDistro } from "@wasys-dev/unkernel"` — standalone scoped fork SDK.
+- The Node SDK defaults to x86_64 and fetches the kernel, initramfs, compiler and Alpine image from the paired [Wasys release](https://github.com/wasys-dev/wasys/releases/tag/v0.1.0). Before that release is available, use a mirror. The SDK verifies the three runtime asset digests before compilation. Distro images are checked against distros.json.
+- A mirror can provide x86_64/hybrid/kernel32.wasm, x86_64/initramfs-alpine-rc.cpio and x86_64/wafex/compiler.wasm under WASYS_ASSET_BASE_URL or assets.baseUrl. Set UNKERNEL_RELEASE_URL separately for the distro index and images. Use a CORS-enabled mirror for browser deployments.
+- The upstream performance figures and examples below describe the upstream implementation. They do not measure this fork's x86_64 backend.
 
-```ts
-import { createKernel } from "@wasys-dev/unkernel"; // or "wasys/unkernel"
-
-const vm = await createKernel({
-  backend: "wasys", // default; or "unkernel" for kwemu
-  assets: { baseUrl: "https://assets.example.com/wasys/" }, // or { offline: true }
-});
+```js
+import { createKernel, fetchDistro } from "@wasys-dev/unkernel";
+const vm = await createKernel({ distro: await fetchDistro("alpine") });
 ```
 
 ## ⚡ Performance

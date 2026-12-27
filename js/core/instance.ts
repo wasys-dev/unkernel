@@ -53,6 +53,10 @@ export type BootProgress =
 	| { stage: "start"; cmdline: string };
 
 export interface CreateKernelOptions {
+	/** Execution architecture (defaults to x86_64 Track B via WASYS_ASSET_BASE_URL). */
+	arch?: "x86_64" | "arm64";
+	/** Optional per-instance Wasm import augmentation hook. */
+	extraImports?: (imports: Record<string, Record<string, unknown>>, kernel: unknown) => void;
 	/**
 	 * Resume a snapshot (KernelInstance.snapshot()) instead of booting: the
 	 * same kernel build; initrd, cmdline and memoryMiB are ignored. In
@@ -1364,6 +1368,7 @@ export async function bootLocalKernel(
 	try {
 		kernel = new Kernel({
 			module, initrd, cmdline, disks, net,
+			extraImports: opts.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
