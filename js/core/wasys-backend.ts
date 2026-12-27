@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Thin backend router & on-demand asset resolution for @wasys-dev/unkernel (RC010-U1 / RC5-ASSET-WIRE-003).
+// Thin backend router & on-demand asset resolution for @wasys-dev/unkernel.
 
+import { releaseBase } from "./wasys-release.ts";
 import {
 	AssetError,
 	AssetResolver,
@@ -69,17 +70,18 @@ async function fetchVerifiedBytes(
 	assetKind: "wasys-kernel" | "unkernel-kernel",
 	offline: boolean,
 	signal?: AbortSignal,
+	request: typeof fetch = globalThis.fetch,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	if (offline) {
 		throw new AssetError(
-			"download",
+			"offline",
 			assetKind,
 			"Offline mode blocks remote fetch for '" + kindLabel + "' (" + url + "). Provide a local path, Uint8Array, WebAssembly.Module, or disable offline mode.",
 		);
 	}
 	let res: Response;
 	try {
-		res = await fetch(url, { signal });
+		res = await request(url, { signal });
 	} catch (cause) {
 		throw new AssetError("download", assetKind, "Failed to fetch " + kindLabel + " from " + url + ": " + String(cause), { cause });
 	}
@@ -93,14 +95,15 @@ async function fetchVerifiedBytes(
 }
 
 async function loadWafexCompilerBytes(
-	baseUrl: string,
+	url: string,
 	offline: boolean,
 	signal?: AbortSignal,
+	request: typeof fetch = globalThis.fetch,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	const url = baseUrl + TRACK_B_PINNED_ASSETS.compiler.relPath;
 	try {
-		return await fetchVerifiedBytes(url, TRACK_B_PINNED_ASSETS.compiler.sha256, "compiler.wasm", "unkernel-kernel", offline, signal);
+		return await fetchVerifiedBytes(url, TRACK_B_PINNED_ASSETS.compiler.sha256, "compiler.wasm", "unkernel-kernel", offline, signal, request);
 	} catch (err) {
+		if (signal?.aborted || (err instanceof AssetError && err.code === "checksum")) throw err;
 		// Optional fallback to locally installed MIT @wasys-dev/wafex-assets (zero reverse import of wasys!)
 		try {
 			const fsMod = await import(/* @vite-ignore */ "node:fs");
@@ -161,25 +164,22 @@ export async function applyOnDemandUnkernelAssetOptions<TOpts extends UnkernelBo
 async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	opts: TOpts,
 	unkernelBootFn: (opts: TOpts) => Promise<THandle>,
-	createAssetResolver?: AssetResolverFactory,
 ): Promise<THandle> {
 	const baseUrl = readAssetBaseUrl(opts.assets);
-	const offline = Boolean(opts.assets?.offline);
-	if (!baseUrl) {
-		// Delegate to AssetResolver so callers receive standard AssetError { code: "download", kind: "unkernel-kernel" }
-		// with ZERO silent fallback to ARM64!
-		const resolver = createAssetResolver ? createAssetResolver(opts.assets) : new AssetResolver(opts.assets);
-		await resolver.resolveWasmModule("unkernel-kernel");
-		throw new AssetError("download", "unkernel-kernel", "Missing x86_64 Track B assets: set WASYS_ASSET_BASE_URL or opts.assets.baseUrl (no silent ARM64 fallback).");
-	}
-
+	// Release downloads have a flat namespace. Custom mirrors preserve their directory layout.
+	const assetUrl = (asset: { relPath: string }) => baseUrl
+		? baseUrl + asset.relPath
+		: releaseBase + asset.relPath.slice(asset.relPath.lastIndexOf("/") + 1);
+	const offline = Boolean(opts.assets?.offline) || opts.assets?.allowRemote === false;
+	const request = opts.assets?.fetch ?? globalThis.fetch;
+	const signal = opts.signal ?? opts.assets?.signal;
 	const optsRec = opts as Record<string, unknown>;
 	const [kernelBytes, initrdBytes, compilerBytes] = await Promise.all([
-		fetchVerifiedBytes(baseUrl + TRACK_B_PINNED_ASSETS.kernel32.relPath, TRACK_B_PINNED_ASSETS.kernel32.sha256, "x86_64/hybrid/kernel32.wasm", "unkernel-kernel", offline, opts.signal),
+		fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.kernel32), TRACK_B_PINNED_ASSETS.kernel32.sha256, "x86_64/hybrid/kernel32.wasm", "unkernel-kernel", offline, signal, request),
 		optsRec.initrd !== undefined
 			? Promise.resolve(null)
-			: fetchVerifiedBytes(baseUrl + TRACK_B_PINNED_ASSETS.initrd.relPath, TRACK_B_PINNED_ASSETS.initrd.sha256, "x86_64/initramfs-alpine-rc.cpio", "unkernel-kernel", offline, opts.signal),
-		loadWafexCompilerBytes(baseUrl, offline, opts.signal),
+			: fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.initrd), TRACK_B_PINNED_ASSETS.initrd.sha256, "x86_64/initramfs-alpine-rc.cpio", "unkernel-kernel", offline, signal, request),
+		loadWafexCompilerBytes(assetUrl(TRACK_B_PINNED_ASSETS.compiler), offline, signal, request),
 	]);
 
 	const [kernelMod, compilerMod, snapshotCompilerMod, snapshotBlockMod, slotHostMod] = await Promise.all([
@@ -289,18 +289,11 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			compilerClosedClean = false;
 			errors.push("compiler.close() failed: " + String(e));
 		}
+		// The slot owner restores only its own entries. Other table entries belong to Linux.
 		try {
-			const tbl = kernelRef?.exports?.__indirect_function_table as WebAssembly.Table | undefined;
-			if (tbl && typeof tbl.set === "function") {
-				for (let j = 0; j < tbl.length; j++) {
-					try { tbl.set(j, null); } catch {}
-				}
-			}
-		} catch {}
-		try {
-			hostRuntime.dispose?.();
+			hostRuntime.assertShutdown();
 		} catch (e) {
-			errors.push("hostRuntime.dispose() failed: " + String(e));
+			errors.push("Host slot imbalance: " + String(e));
 		}
 		if (errors.length > 0) {
 			finalizeError = new Error("Track B finalize() failed closed: " + errors.join("; "));
@@ -335,36 +328,41 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		}
 		const origClose = typeof rec.close === "function" ? rec.close.bind(vm) : null;
 		rec.close = async () => {
-			finalize();
-			if (origClose) return origClose();
+			try {
+				if (origClose) return await origClose();
+				if (!finalized && typeof rec.stop === "function") return await rec.stop();
+			} finally {
+				finalize();
+			}
 		};
 		return vm;
 	} catch (e) {
-		finalize();
+		try {
+			finalize();
+		} catch (cleanup) {
+			throw new AggregateError([e, cleanup], "Kernel startup and cleanup failed", { cause: e });
+		}
 		throw e;
 	}
 }
 
-let registeredUnkernel = false;
+const adapters = new WeakMap<object, BackendAdapter<unknown, unknown>>();
 
 export function registerUnkernelBackend<TOpts extends UnkernelBootOptionsLike, THandle>(
 	unkernelBootFn: (opts: TOpts) => Promise<THandle>,
 	hasBundledKernelFn?: () => boolean,
 	createAssetResolver?: AssetResolverFactory,
 ): BackendAdapter<TOpts, THandle> {
-	const existing = getBackend<TOpts, THandle>("unkernel");
-	if (existing && registeredUnkernel) {
-		return existing;
-	}
-	registeredUnkernel = true;
-	return registerBackend<TOpts, THandle>({
+	const existing = adapters.get(unkernelBootFn);
+	if (existing) return existing as BackendAdapter<TOpts, THandle>;
+	const adapter = registerBackend<TOpts, THandle>({
 		name: "unkernel",
-		version: "0.3.0",
+		version: "0.3.0-alpha.1",
 		license: "MIT",
 		capabilities: UNKERNEL_BACKEND_CAPABILITIES,
 		createKernel: async (_platform, opts = {} as TOpts) => {
 			if (!(opts as Record<string, unknown>).kernel && (opts.arch ?? "x86_64") === "x86_64") {
-				return bootTrackBX86_64(opts, unkernelBootFn, createAssetResolver);
+				return bootTrackBX86_64(opts, unkernelBootFn);
 			}
 			const bundledPresent = hasBundledKernelFn ? hasBundledKernelFn() : false;
 			const resolver = createAssetResolver
@@ -374,23 +372,8 @@ export function registerUnkernelBackend<TOpts extends UnkernelBootOptionsLike, T
 			return unkernelBootFn(effectiveOpts);
 		},
 	});
-}
-
-function isUnkernelAbiModule(kernel: unknown): boolean {
-	if (
-		typeof WebAssembly === "undefined" ||
-		typeof WebAssembly.Module !== "function" ||
-		!(kernel instanceof WebAssembly.Module)
-	) {
-		return false;
-	}
-	try {
-		return WebAssembly.Module.exports(kernel).some(
-			(exp) => exp.name === "kw_resume" || exp.name === "wasm_host_irqs",
-		);
-	} catch {
-		return false;
-	}
+	adapters.set(unkernelBootFn, adapter as BackendAdapter<unknown, unknown>);
+	return adapter;
 }
 
 export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOptionsLike, THandle>(
@@ -400,14 +383,9 @@ export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOpti
 	hasBundledKernelFn?: () => boolean,
 	createAssetResolver?: AssetResolverFactory,
 ): Promise<THandle> {
-	registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn, createAssetResolver);
+	const localAdapter = registerUnkernelBackend(unkernelBootFn, hasBundledKernelFn, createAssetResolver);
 	const envBackend = typeof process !== "undefined" ? process.env?.WASYS_BACKEND?.trim() : undefined;
-	const requested =
-		!opts.backend && !envBackend
-			? "unkernel"
-			: (!opts.backend && !envBackend && isUnkernelAbiModule((opts as { kernel?: unknown }).kernel)
-				? "unkernel"
-				: resolveBackendName(opts.backend));
+	const requested = !opts.backend && !envBackend ? "unkernel" : resolveBackendName(opts.backend);
 
 	if (requested === "wasys" || requested === "auto") {
 		const wasysAdapter = getBackend<TOpts, THandle>("wasys");
@@ -416,12 +394,15 @@ export async function createKernelWithWasysSwitch<TOpts extends UnkernelBootOpti
 		}
 		if (requested === "wasys") {
 			throw new Error(
-				"Backend 'wasys' is not registered in @wasys-dev/unkernel (reverse auto-import of 'wasys' is disabled per WASYS-V0.1.0-RC.md:35).",
+				"Backend 'wasys' is not registered in @wasys-dev/unkernel.",
 			);
 		}
 	}
 
-	const adapter = getBackend<TOpts, THandle>(requested === "auto" ? "unkernel" : requested);
+	// Importing /web and /node in either order must not switch the other entry point's platform.
+	const adapter = requested === "auto" || requested === "unkernel"
+		? localAdapter
+		: getBackend<TOpts, THandle>(requested);
 	if (!adapter) {
 		throw new Error(`Unknown backend '${requested}'. Available backends: wasys, unkernel.`);
 	}

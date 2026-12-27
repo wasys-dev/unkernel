@@ -88,6 +88,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
     // Spread into the stock unkernel import group; void free stays void.
     imports: {kw_host_jit_compile: delegate('kw_host_jit_compile'),
               kw_host_jit_free: delegate('kw_host_jit_free')},
+    // A VM that never installed a block has no host slots to release.
+    assertShutdown: () => host?.assertShutdown(),
     getHost: build,
     collect: () => build().collected,
   };

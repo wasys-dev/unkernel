@@ -39,7 +39,8 @@ jobs:
         working-directory: unkernel
         run: |
           ln -s "$GITHUB_WORKSPACE/wasys/node_modules" node_modules
-          node --test --test-concurrency=2 test/jit.test.ts test/tty.test.ts test/block.test.ts test/distro-fetch.test.ts
+          node scripts/build-tsc.mjs
+          node --test --test-concurrency=2 test/wasys-backend-switch.test.ts test/jit.test.ts test/tty.test.ts test/block.test.ts test/distro-fetch.test.ts
       - uses: actions/upload-artifact@v4
         with:
           name: sdk-validation-${{ github.sha }}

@@ -69,11 +69,11 @@ export function loadBytes(src: BytesSource, opts: LoadOptions = {}): Promise<Uin
  * distros.json) as a local image file for createKernel({ distro }). In a
  * source checkout: its build, vendor/build/distro/<name>.erofs (never a
  * download). In an installed package: downloaded once from the GitHub
- * release of this package's version (UNKERNEL_RELEASE_URL overrides it)
+ * paired Wasys release (UNKERNEL_RELEASE_URL overrides it)
  * into a cache directory (defaultCacheDir(); UNKERNEL_CACHE_DIR), checked
  * against the release's size and SHA-256, and reused while it matches.
  * Rejects with a DistroFetchError (`offline` when the network failed and
- * nothing usable was cached). The SDK never downloads anything else.
+ * nothing usable was cached).
  */
 // String(): a bundler that sees new URL("..", import.meta.url) takes ".." for an asset to
 // emit, and Turbopack (Next.js) fails the build when it cannot resolve it.

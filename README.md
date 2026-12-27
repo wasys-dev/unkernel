@@ -34,18 +34,15 @@ This fork is staged as **`@wasys-dev/unkernel@0.3.0-alpha.1`** (MIT) in a 3-pack
 
 - **DAG:** `wasys/unkernel` → `@wasys-dev/unkernel` → `@wasys-dev/core` (zero circular peer, zero reverse import).
 - **Entry contracts (identical `===` function references):**
-  - `import { createKernel, fetchDistro } from "wasys/unkernel"` — thin re-export of `@wasys-dev/unkernel` (root `wasys` entrypoint and CLI are intentionally excluded in `v0.1.0-rc.7`).
+  - `import { createKernel, fetchDistro } from "wasys/unkernel"` — thin re-export of `@wasys-dev/unkernel` (root `wasys` entrypoint and CLI are intentionally excluded in `v0.1.0`).
   - `import { createKernel, fetchDistro } from "@wasys-dev/unkernel"` — standalone scoped fork SDK.
-- **Default architecture & engine:** `x86_64` Track B by default (`x86_64/hybrid/kernel32.wasm`, `x86_64/initramfs-alpine-rc.cpio`, `x86_64/wafex/compiler.wasm`), fetched on demand from `WASYS_ASSET_BASE_URL` or `opts.assets.baseUrl` with strict SHA-256 verification and zero silent ARM64 fallback. Explicit `{ arch: "arm64" }` remains supported for ARM64 smoke tests.
-- **Local staged RC vs public availability:** Verified against a local loopback HTTP mirror and offline `npm install`; public npm and GitHub Releases are **NOT YET PUBLISHED**.
+- The Node SDK defaults to x86_64 and fetches the kernel, initramfs, compiler and Alpine image from the paired [Wasys release](https://github.com/wasys-dev/wasys/releases/tag/v0.1.0). Before that release is available, use a mirror. The SDK verifies the three runtime asset digests before compilation. Distro images are checked against distros.json.
+- A mirror can provide x86_64/hybrid/kernel32.wasm, x86_64/initramfs-alpine-rc.cpio and x86_64/wafex/compiler.wasm under WASYS_ASSET_BASE_URL or assets.baseUrl. Set UNKERNEL_RELEASE_URL separately for the distro index and images. Use a CORS-enabled mirror for browser deployments.
+- The upstream performance figures and examples below describe the upstream implementation. They do not measure this fork's x86_64 backend.
 
-```ts
-import { createKernel, fetchDistro } from "@wasys-dev/unkernel"; // or "wasys/unkernel"
-
-const vm = await createKernel({
-  distro: await fetchDistro("alpine"),
-  assets: { baseUrl: "https://assets.example.com/wasys/" }, // or set WASYS_ASSET_BASE_URL
-});
+```js
+import { createKernel, fetchDistro } from "@wasys-dev/unkernel";
+const vm = await createKernel({ distro: await fetchDistro("alpine") });
 ```
 
 ## ⚡ Performance

@@ -22,18 +22,25 @@ test("@wasys-dev/unkernel and wasys share @wasys-dev/core registry with zero cir
 	assert.equal(resolveBackendName(), "wasys");
 	assert.ok(getBackend("unkernel"), "unkernel backend should register on import");
 
-	// Default createKernel() routes to 'wasys' backend (auto-importing wasys)
-	const vm = await createKernel({
-		assets: {
-			assets: {
-				"wasys-kernel": MINIMAL_WASM,
-			},
-		},
-	});
-	assert.ok(getBackend("wasys"), "wasys backend should be auto-registered in shared registry");
-	assert.ok(getCoreRegistry().backends.has("wasys"));
+	const requested: string[] = [];
+	await assert.rejects(createKernel({
+		assets: { fetch: async (url) => {
+			requested.push(String(url));
+			return new Response(null, { status: 404 });
+		} },
+	}), (err: unknown) => err instanceof AssetError && err.code === "download");
+	const base = "https://github.com/wasys-dev/wasys/releases/download/v0.1.0/";
+	assert.deepEqual(requested.sort(), ["compiler.wasm", "initramfs-alpine-rc.cpio", "kernel32.wasm"].map(f => base + f));
+	assert.equal(getBackend("wasys"), undefined);
 	assert.ok(getCoreRegistry().backends.has("unkernel"));
-	assert.ok(vm.cmdline !== undefined);
+});
+
+test("node and web launchers retain their own boot functions", async () => {
+	const { createKernelWithWasysSwitch } = await import("../js/core/wasys-backend.ts");
+	const opts = {arch: "arm64" as const};
+	for (const platform of ["web", "node"] as const) {
+		assert.equal(await createKernelWithWasysSwitch(async () => platform, opts, platform, () => true), platform);
+	}
 });
 
 test("backend: 'unkernel' resolves unkernel.wasm via AssetResolver (offline block & custom baseUrl)", async () => {
@@ -41,6 +48,7 @@ test("backend: 'unkernel' resolves unkernel.wasm via AssetResolver (offline bloc
 		() =>
 			createKernel({
 				backend: "unkernel",
+				arch: "arm64",
 				assets: {
 					offline: true,
 					resolveLocalPackage: async () => undefined,
@@ -54,6 +62,7 @@ test("backend: 'unkernel' resolves unkernel.wasm via AssetResolver (offline bloc
 		() =>
 			createKernel({
 				backend: "unkernel",
+				arch: "arm64",
 				assets: {
 					baseUrl: "https://self-hosted.example.com/unkernel/v0.3.0",
 					resolveLocalPackage: async () => undefined,
@@ -112,13 +121,14 @@ test("pack-unkernel-assets.mjs --dry-run produces pure-GPL asset manifest", () =
 	assert.equal(parsed.manifest.packageName, "@wasys-dev/unkernel-assets");
 });
 
-const REAL_UNKERNEL_WASM = "/tmp/unkernel-bench/node_modules/unkernel/dist/unkernel.wasm";
+const REAL_UNKERNEL_WASM = process.env.UNKERNEL_ARM64_WASM ?? "";
 test(
 	"live boot smoke test: @wasys-dev/unkernel backend:'unkernel' boots real unkernel.wasm via on-demand asset path",
 	{ skip: !fs.existsSync(REAL_UNKERNEL_WASM) },
 	async () => {
 		const vm = await createKernel({
 			backend: "unkernel",
+			arch: "arm64",
 			assets: {
 				assets: {
 					"unkernel-kernel": REAL_UNKERNEL_WASM,
@@ -149,12 +159,13 @@ test("dist/cli.mjs bin shim exists, is executable, and responds cleanly to --hel
 	assert.match(out, /usage/i);
 });
 
-test("default arch stays x86_64 with explicit arm64 override through the wasys backend switch", async () => {
-	const binaryMod = await import("../../wasys/dist/core/binary.js");
-	assert.equal(binaryMod.normalizeDistroArch(undefined), "x86_64");
-	assert.equal(binaryMod.normalizeDistroArch("arm64"), "arm64");
-	assert.equal(binaryMod.normalizeDistroArch("aarch64"), "arm64");
-	assert.equal(resolveBackendName(undefined), "wasys");
+test("x86_64 disabled network access respects allowRemote", async () => {
+	let requests = 0;
+	await assert.rejects(createKernel({ assets: {
+		allowRemote: false,
+		fetch: async () => { ++requests; return new Response(); },
+	} }), (err: unknown) => err instanceof AssetError && err.code === "offline");
+	assert.equal(requests, 0);
 });
 
 test("@wasys-dev/unkernel/web imports cleanly with zero static node:* imports and exposes createKernel", async () => {
