@@ -1,7 +1,7 @@
 {
   "name": "@wasys-dev/unkernel",
-  "version": "0.3.0",
-  "description": "Drop-in Unkernel-compatible Linux on WebAssembly SDK backed by standard Linux + wafex (wasys) by default, with optional kwemu backend and on-demand GPL asset loading",
+  "version": "0.3.0-alpha.1",
+  "description": "Unkernel-compatible JavaScript SDK with a Linux and wafex backend and separately hosted runtime assets",
   "license": "MIT",
   "author": "Pooya Parsa <pooya@pi0.io>",
   "repository": {
@@ -62,16 +62,12 @@
     "README.md"
   ],
   "dependencies": {
-    "@wasys-dev/core": "^0.1.0"
+    "@wasys-dev/core": "0.1.0"
   },
   "peerDependencies": {
-    "wasys": ">=0.1.0",
     "@wasys-dev/unkernel-assets": "*"
   },
   "peerDependenciesMeta": {
-    "wasys": {
-      "optional": true
-    },
     "@wasys-dev/unkernel-assets": {
       "optional": true
     }
