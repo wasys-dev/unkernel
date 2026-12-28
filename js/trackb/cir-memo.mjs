@@ -90,10 +90,19 @@ function copyResult(entry) {
   }
 }
 
-export function createCirMemo({expanded = false} = {}) {
-  const useExpandedLimits = expanded === true;
+export function createCirMemo({expanded = false, segmented = false} = {}) {
+  const useSegmented = segmented === true;
+  // Segmented mode uses the same global expanded limits, never a per-segment
+  // allowance. The default and expanded-only FIFO modes remain unchanged.
+  const useExpandedLimits = expanded === true || useSegmented;
   const slotCount = useExpandedLimits ? EXPANDED_SLOT_COUNT : SLOT_COUNT;
   const maxStorageBytes = useExpandedLimits ? EXPANDED_MAX_STORAGE_BYTES : MAX_STORAGE_BYTES;
+  const protectedLimit = Math.floor(slotCount * 3 / 4);
+  const protectedBytesLimit = Math.floor(maxStorageBytes * 3 / 4);
+  const PROBATION = 0, PROTECTED = 1;
+  const newQueue = () => ({head:null, tail:null, count:0, bytes:0});
+  const probation = newQueue();
+  const protectedQueue = newQueue();
   // One recent compile snapshot per PC. A PC with a different input or budget
   // replaces its prior entry; exact requests are compared by content.
   const entries = new Map();
@@ -110,6 +119,12 @@ export function createCirMemo({expanded = false} = {}) {
     capacityEvictions:0,
     samePcByteChanges:0,
     parameterMismatches:0,
+    probationHits:0,
+    protectedHits:0,
+    promotions:0,
+    demotions:0,
+    clockSteps:0,
+    secondChances:0,
     entries:0,
     storageBytes:0,
     rejectionReasons:Object.create(null),
@@ -118,6 +133,74 @@ export function createCirMemo({expanded = false} = {}) {
   // The capture is consumed by the following remember() or discarded by the
   // next lookup(), preventing compiler-side writes from changing the key.
   let pending = null;
+
+  // Intrusive queues make insertion, removal and promotion constant time.
+  // Only a protected eviction/demotion walks reference bits, and each cleared
+  // bit buys at most one extra CLOCK step until the entry is touched again.
+  function append(queue, entry, segment) {
+    entry.segment = segment;
+    entry.prev = queue.tail;
+    entry.next = null;
+    if (queue.tail) queue.tail.next = entry;
+    else queue.head = entry;
+    queue.tail = entry;
+    queue.count++;
+    queue.bytes += entry.payloadBytes;
+  }
+
+  function unlink(queue, entry) {
+    if (entry.prev) entry.prev.next = entry.next;
+    else queue.head = entry.next;
+    if (entry.next) entry.next.prev = entry.prev;
+    else queue.tail = entry.prev;
+    entry.prev = null;
+    entry.next = null;
+    queue.count--;
+    queue.bytes -= entry.payloadBytes;
+  }
+
+  function demoteProtected(avoid = null) {
+    let entry = protectedQueue.head;
+    while (entry) {
+      metrics.clockSteps++;
+      // A just-promoted entry is already newest in the queue. Leave it a
+      // chance even when every older entry had its reference bit set.
+      if (entry === avoid && protectedQueue.count > 1) {
+        unlink(protectedQueue, entry);
+        append(protectedQueue, entry, PROTECTED);
+        entry = protectedQueue.head;
+        continue;
+      }
+      if (!entry.referenced) {
+        unlink(protectedQueue, entry);
+        append(probation, entry, PROBATION);
+        metrics.demotions++;
+        return true;
+      }
+      entry.referenced = false;
+      metrics.secondChances++;
+      unlink(protectedQueue, entry);
+      append(protectedQueue, entry, PROTECTED);
+      entry = protectedQueue.head;
+    }
+    return false;
+  }
+
+  function touch(entry) {
+    if (entry.segment === PROBATION) {
+      metrics.probationHits++;
+      unlink(probation, entry);
+      entry.referenced = false;
+      append(protectedQueue, entry, PROTECTED);
+      metrics.promotions++;
+      while (protectedQueue.count > protectedLimit || protectedQueue.bytes > protectedBytesLimit) {
+        if (!demoteProtected(entry)) break;
+      }
+    } else {
+      metrics.protectedHits++;
+      entry.referenced = true;
+    }
+  }
 
   function reject(reason) {
     metrics.rejected++;
@@ -128,6 +211,8 @@ export function createCirMemo({expanded = false} = {}) {
   function clearEntry(pc, eviction = false) {
     const entry = entries.get(pc);
     if (!entry) return false;
+    if (useSegmented)
+      unlink(entry.segment === PROBATION ? probation : protectedQueue, entry);
     entries.delete(pc);
     metrics.entries--;
     metrics.storageBytes -= entry.payloadBytes;
@@ -139,6 +224,10 @@ export function createCirMemo({expanded = false} = {}) {
   }
 
   function evictOldest() {
+    if (useSegmented) {
+      if (!probation.head && !demoteProtected()) return false;
+      return clearEntry(probation.head.pc, true);
+    }
     const first = entries.keys().next();
     if (first.done) return false;
     clearEntry(first.value, true);
@@ -201,6 +290,7 @@ export function createCirMemo({expanded = false} = {}) {
       return reject('lookup_copy_failed');
     }
     metrics.hits++;
+    if (useSegmented) touch(found.entry);
     return result;
   }
 
@@ -212,6 +302,7 @@ export function createCirMemo({expanded = false} = {}) {
     if (!found?.entry) return null;
     metrics.hits++;
     const {entry, key} = found;
+    if (useSegmented) touch(entry);
     const invalidReason = validateCir3(entry.cir, entry.pc, entry.input.byteLength,
       entry.limit, entry.consumedBytes, entry.decoded);
     const metadata = {
@@ -289,6 +380,10 @@ export function createCirMemo({expanded = false} = {}) {
       payloadBytes,
     };
     entries.set(key.pc, entry);
+    if (useSegmented) {
+      entry.referenced = false;
+      append(probation, entry, PROBATION);
+    }
     metrics.entries++;
     metrics.storageBytes += payloadBytes;
     metrics.stored++;
@@ -299,6 +394,19 @@ export function createCirMemo({expanded = false} = {}) {
     return {
       slotCount,
       storageLimitBytes:maxStorageBytes,
+      segmented:useSegmented,
+      probationEntries:probation.count,
+      probationBytes:probation.bytes,
+      protectedEntries:protectedQueue.count,
+      protectedBytes:protectedQueue.bytes,
+      protectedLimitEntries:useSegmented ? protectedLimit : 0,
+      protectedLimitBytes:useSegmented ? protectedBytesLimit : 0,
+      probationHits:metrics.probationHits,
+      protectedHits:metrics.protectedHits,
+      promotions:metrics.promotions,
+      demotions:metrics.demotions,
+      clockSteps:metrics.clockSteps,
+      secondChances:metrics.secondChances,
       storageBytes:metrics.storageBytes,
       maxInputBytes:MAX_INPUT_BYTES,
       maxCirBytes:MAX_CIR_BYTES,
@@ -322,6 +430,10 @@ export function createCirMemo({expanded = false} = {}) {
   function clear() {
     pending = null;
     entries.clear();
+    probation.head = probation.tail = null;
+    probation.count = probation.bytes = 0;
+    protectedQueue.head = protectedQueue.tail = null;
+    protectedQueue.count = protectedQueue.bytes = 0;
     metrics.storageBytes = 0;
     metrics.entries = 0;
   }
