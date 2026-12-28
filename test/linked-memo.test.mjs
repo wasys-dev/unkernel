@@ -548,3 +548,39 @@ snapshot.clear();
 assert.equal(snapshot.entries, 0);
 assert.equal(snapshot.bytes, 0);
 console.log('linked memo mock: PASS');
+
+// A one-instruction trace is reusable, an explicitly requested step is not.
+for (const shortBlocks of [false, true]) {
+  const mock = mockImports();
+  const {imports, snapshot} = createLinkedMemo(mock.imports, () => memory,
+    {twoPage:true, branchHints:true, shortBlocks});
+  const bytes = Uint8Array.of(0xe5, 2, 3, 4);
+  for (let i = 0; i < 2; ++i) for (const limit of [8, 1]) {
+    assert.equal(compile(imports, {bytes, limit}), MODULE.byteLength);
+    assert.equal(imports.take_consumed_bytes(), bytes.length);
+    assert.equal(imports.take_consumed_bytes(), 0);
+    assert.equal(new DataView(memory.buffer).getUint32(COUNT, true), 1);
+  }
+  assert.equal(mock.compiles, 4 - Number(shortBlocks));
+  assert.equal(snapshot.moduleOutputs, mock.compiles);
+  assert.equal(snapshot.shortHits, Number(shortBlocks));
+  const before = mock.compiles;
+  assert.equal(compile(imports, {bytes, capacity:8}), 0);
+  bytes[2]++;
+  compile(imports, {bytes});
+  compile(imports, {bytes, limit:4});
+  assert.equal(mock.compiles, before + 3);
+  for (let i = 0; i < 2; i++) compileTwoPage(imports, {bytes});
+  assert.equal(mock.twoPageCalls, 2 - Number(shortBlocks));
+  const page = new Uint8Array(PAGE_BYTES);
+  page[PAGE_BYTES - 1] = 1;
+  compileTwoPage(imports, {bytes, pageBytes:page});
+  assert.equal(mock.twoPageCalls, 3 - Number(shortBlocks));
+  assert.equal(snapshot.shortHits, 2 * Number(shortBlocks));
+  const outputs = snapshot.moduleOutputs;
+  assert.equal(compile(imports, {bytes:Uint8Array.of(0xe2)}), 5);
+  assert.equal(snapshot.branchRequests, 1);
+  assert.equal(snapshot.moduleOutputs, outputs);
+  snapshot.clear();
+  assert.equal(snapshot.bytes, 0);
+}

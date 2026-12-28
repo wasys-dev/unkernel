@@ -58,6 +58,7 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
+  shortBlocks = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -67,6 +68,11 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
+  if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
+  // A normal trace may terminate after its first instruction. A caller
+  // requesting single-step execution still bypasses both lookups.
+  const minDecoded = shortBlocks ? 1 : 2;
+  let shortHits = 0;
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
@@ -291,6 +297,7 @@ export function createLinkedMemo(imports, getMemory, {
     pendingBranchPage = 0n;
     touch(entry);
     ++hits;
+    if (entry.decoded === 1) ++shortHits;
     if (twoPageContext) ++twoPageHits;
     return entry.wasm.byteLength;
   }
@@ -319,6 +326,7 @@ export function createLinkedMemo(imports, getMemory, {
     pendingBranchPage = entry.requestedPage;
     touch(entry);
     ++hits;
+    if (entry.decoded === 1) ++shortHits;
     ++branchHintHits;
     return 5;
   }
@@ -416,7 +424,7 @@ export function createLinkedMemo(imports, getMemory, {
       const data = new DataView(buffer);
       if (context.countPtr > buffer.byteLength - 4) return status;
       decoded = data.getUint32(context.countPtr, true);
-      if (decoded <= 1 || decoded > context.limit || pendingConsumedBytes <= 0 ||
+      if (decoded < minDecoded || decoded > context.limit || pendingConsumedBytes <= 0 ||
           pendingConsumedBytes > context.inputLength) return status;
       output = new Uint8Array(buffer, context.outputPtr, length).slice();
     } catch {
@@ -470,7 +478,7 @@ export function createLinkedMemo(imports, getMemory, {
       const data = new DataView(buffer);
       if (context.countPtr > buffer.byteLength - 4) return status;
       decoded = data.getUint32(context.countPtr, true);
-      if (decoded <= 1 || decoded > context.limit || pendingConsumedBytes <= 0 ||
+      if (decoded < minDecoded || decoded > context.limit || pendingConsumedBytes <= 0 ||
           pendingConsumedBytes > context.inputLength) return status;
       output = new Uint8Array(buffer, context.outputPtr, length).slice();
     } catch {
@@ -500,6 +508,8 @@ export function createLinkedMemo(imports, getMemory, {
   }
 
   const snapshot = Object.freeze({
+    get shortHits() { return shortHits; },
+    get shortBlocks() { return shortBlocks; },
     get moduleOutputs() { return moduleOutputs; },
     get branchRequests() { return branchRequests; },
     get entries() { return entries.size; },
