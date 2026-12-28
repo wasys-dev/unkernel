@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+name: Linked input sharing
+on:
+  push:
+    branches: [codex/linked-input-sharing]
+permissions:
+  contents: read
+jobs:
+  linked-memo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test test/linked-memo.test.mjs

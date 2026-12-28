@@ -96,6 +96,8 @@ export function createLinkedMemo(imports, getMemory, {
   let lruTail = null;
   let payloadBytes = 0;
   let sharedInputBytes = 0;
+  let sharedInputEvents = 0;
+  let sharedInputBytesTotal = 0;
   let hits = 0;
   let misses = 0;
   let bypasses = 0;
@@ -406,6 +408,12 @@ export function createLinkedMemo(imports, getMemory, {
       }
     }
     if (!inputRef) inputRef = addInput(context, inputCopy);
+    // Count only attachments that still have another resident owner after
+    // eviction, rather than a pin reused as the sole owner.
+    if (inputRef.refs > 1) {
+      ++sharedInputEvents;
+      sharedInputBytesTotal += inputRef.bytes.byteLength;
+    }
     const entry = {
       key,
       kind,
@@ -581,6 +589,9 @@ export function createLinkedMemo(imports, getMemory, {
     get bytes() { return payloadBytes; },
     // Logical input bytes saved by sharing; bytes reports retained payload once.
     get sharedInputBytes() { return sharedInputBytes; },
+    // Cumulative successful attachments, preserved across clear like hits.
+    get sharedInputEvents() { return sharedInputEvents; },
+    get sharedInputBytesTotal() { return sharedInputBytesTotal; },
     get hits() { return hits; },
     get misses() { return misses; },
     get bypasses() { return bypasses; },

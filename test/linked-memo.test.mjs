@@ -590,14 +590,19 @@ assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
   assert.equal(hint(), 5);
   assert.equal(staged(input), MODULE.byteLength);
   assert.equal(stats.sharedInputBytes, input.byteLength);
+  assert.equal(stats.sharedInputEvents, 1);
+  assert.equal(stats.sharedInputBytesTotal, input.byteLength);
   assert.equal(stats.bytes, sharedPayload, 'count the shared input once');
 
   assert.equal(staged(changed), MODULE.byteLength);
   assert.equal(stagedCalls, 2);
   assert.equal(stats.sharedInputBytes, 0, 'same prefix with a different tail cannot share');
+  assert.equal(stats.sharedInputEvents, 1);
   assert.equal(stats.bytes, sharedPayload + input.byteLength);
   assert.equal(staged(input), MODULE.byteLength);
   assert.equal(stats.sharedInputBytes, input.byteLength);
+  assert.equal(stats.sharedInputEvents, 2);
+  assert.equal(stats.sharedInputBytesTotal, 2 * input.byteLength);
   assert.equal(stats.bytes, sharedPayload);
 
   const filler = Uint8Array.from([1, 2, 3, 4]);
@@ -609,6 +614,7 @@ assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
   assert.equal(stats.branchHintEntries, 0);
   assert.equal(stats.twoPageEntries, 1);
   assert.equal(stats.sharedInputBytes, 0);
+  assert.equal(stats.sharedInputEvents, 2, 'events survive eviction');
   const fillerPayload = filler.byteLength + MODULE.byteLength;
   assert.equal(stats.bytes, PAGE_BYTES + MODULE.byteLength + input.byteLength +
     (stats.maxEntries - 1) * fillerPayload, 'the remaining owner still pays for the input');
@@ -625,6 +631,8 @@ assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
   assert.equal(stats.entries, 0);
   assert.equal(stats.bytes, 0);
   assert.equal(stats.sharedInputBytes, 0);
+  assert.equal(stats.sharedInputEvents, 3, 'clear preserves cumulative events');
+  assert.equal(stats.sharedInputBytesTotal, 3 * input.byteLength);
 }
 
 snapshot.clear();
