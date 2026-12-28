@@ -30,6 +30,7 @@ export interface WafexRuntime {
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
 	preRAExperiment?: 0 | 1 | 3;
+	costStats?: boolean;
 }
 
 export interface WasysBackendOptions {
@@ -216,6 +217,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	const compiler = await snapshotCompilerMod.createSnapshotCompiler(compilerMod, {
 		dispatch: true,
 		preRAExperiment: pair?.preRAExperiment,
+		costStats: pair?.costStats,
 		memoryProvider: "external",
 		externalProfile: "general",
 		multiblock: true,

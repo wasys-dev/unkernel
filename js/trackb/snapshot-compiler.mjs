@@ -23,7 +23,11 @@ const PRE_RA_STAT_NAMES = Object.freeze([
   'reuseStores', 'reuseHits', 'reuseRejects', 'reuseInvalidations',
 ]);
 
-function configurePreRACi(exports, modeIndex) {
+const COST_STATS = Object.freeze([...PRE_RA_STAT_NAMES, 'skippedIneligible', 'cirCacheHits',
+  'repeatableHits', 'wasmEmissions', 'cirGenerations']);
+
+function configurePreRACi(exports, modeIndex, costStats) {
+  const names = costStats ? COST_STATS : PRE_RA_STAT_NAMES;
   const control = exports.WafexPreRAColdControl;
   const stats = exports.WafexPreRAColdStats;
   assert(typeof control === 'function' && control.length === 2 &&
@@ -35,19 +39,19 @@ function configurePreRACi(exports, modeIndex) {
   assert(control(1, mode) === mode && control(0, 0n) === mode,
     'Pre-RA mode query mismatch');
   assert(control(2, 0n) === 0n, 'Pre-RA stats reset rejected');
-  // Slots 0..7 are the public experimental contract. Do not probe other slots.
+  // The caller explicitly identifies the extended compiler ABI for slots 8..12.
   const readStats = () => {
     const result = {mode:modeIndex};
-    for (let slot=0; slot<PRE_RA_STAT_NAMES.length; ++slot) {
+    for (let slot=0; slot<names.length; ++slot) {
       const value = stats(slot);
       assert(typeof value === 'bigint' && value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER),
         'invalid Pre-RA stats slot ' + slot);
-      result[PRE_RA_STAT_NAMES[slot]] = Number(value);
+      result[names[slot]] = Number(value);
     }
     return result;
   };
   const reset = readStats();
-  assert(PRE_RA_STAT_NAMES.every(name => reset[name] === 0), 'Pre-RA stats did not reset');
+  assert(names.every(name => reset[name] === 0), 'Pre-RA stats did not reset');
   return readStats;
 }
 
@@ -89,7 +93,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     memoryProvider=externalMM?'external':'none',sharedMemory=false,
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
     hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,branchPage=false,
-    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true,preRAExperiment}={}) {
+    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true,preRAExperiment,costStats=false}={}) {
   assert(['external','software','none'].includes(memoryProvider));
   assert(['strict','general'].includes(externalProfile));
   assert(typeof mem32Table32 === 'boolean');
@@ -278,7 +282,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__init_libc(view().getBigUint64(Number(args)+24,true),view().getBigUint64(Number(args)+32,true));
   e.__libc_start_init();
   e.__wasm_call_ctors();
-  const readPreRAColdStats = preRAExperiment === undefined ? null : configurePreRACi(e, preRAExperiment);
+  const readPreRAColdStats = preRAExperiment === undefined ? null : configurePreRACi(e, preRAExperiment, costStats);
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
