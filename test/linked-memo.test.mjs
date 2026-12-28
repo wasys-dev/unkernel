@@ -109,6 +109,7 @@ const mock = mockImports();
 const {imports, snapshot} = createLinkedMemo(mock.imports, () => memory);
 assert.equal(snapshot.branchHintsEnabled, false);
 assert.equal(snapshot.expandedEnabled, false);
+assert.equal(snapshot.singleStepExactBytesEnabled, false);
 assert.equal(snapshot.maxEntries, 4096);
 assert.equal(snapshot.maxPayloadBytes, 8 * 1024 * 1024);
 
