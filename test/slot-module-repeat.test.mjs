@@ -10,11 +10,11 @@ function wasm(value) {
     1,5,1,96,0,1,127, 3,2,1,0, 7,7,1,3,114,117,110,0,0,
     10,6,1,4,0,65,value,11);
 }
-function padded(value) {
+function padded(value, pad = 256) {
   const base = wasm(value);
   // A custom section makes the final instruction byte fall between the
   // sampled hash positions. Both modules still have valid, distinct code.
-  const pad = 256, size = pad + 1;
+  const size = pad + 1;
   const prefix = [0, size & 127 | 128, size >>> 7, 0];
   const out = new Uint8Array(8 + prefix.length + pad + base.length - 8);
   out.set(base.subarray(0,8));
@@ -163,4 +163,51 @@ test('compiler output counts are separate from Module construction', () => {
   assert.equal(s.wasmEmits, 1);
   assert.equal(s.wasmBytes, wasm(1).length);
   assert.equal(s.coldBytes, 2);
+});
+
+test('tiered admission requires two costly builds and exact bytes', () => {
+  const cache = createModuleReuse('tiered');
+  assert.equal(cache.lookup(wasm(1)), null);
+  const a = padded(1, 4096), b = padded(2, 4096);
+  let t = cache.lookup(a);
+  t.constructMs = 0.01;
+  cache.publish(t, {});
+  assert.equal(cache.snapshot().entries, 0);
+  t = cache.lookup(a);
+  t.constructMs = 0.2;
+  cache.publish(t, {});
+  assert.equal(cache.snapshot().entries, 1);
+  t = cache.lookup(a);
+  t.constructMs = 0.01;
+  cache.publish(t, {});
+  assert.equal(cache.snapshot().entries, 0);
+  t = cache.lookup(a);
+  t.constructMs = 0.2;
+  cache.publish(t, {});
+  t = cache.lookup(a);
+  t.constructMs = 0.2;
+  const module = {};
+  cache.publish(t, module);
+  assert.equal(cache.lookup(a).module, module);
+  const other = cache.lookup(b);
+  assert.equal(other.module, undefined);
+  assert.equal(cache.snapshot().smallBypasses, 1);
+  assert.equal(cache.snapshot().cheapBypasses, 2);
+  cache.clear();
+});
+
+test('tiered host keeps instantiation and rewritten small code independent', () => {
+  const f = fixture('tiered');
+  for (const value of [1, 1, 2, 1]) {
+    assert.equal(f.install(wasm(value)), 0);
+    assert.equal(f.table.get(0)(), value);
+    f.free();
+  }
+  const s = f.host.stats().moduleReuse;
+  assert.equal(s.smallBypasses, 4);
+  assert.equal(s.constructs, 4);
+  assert.equal(s.instantiations, 4);
+  assert.equal(s.hits, 0);
+  assert.equal(s.entries, 0);
+  f.host.assertShutdown();
 });

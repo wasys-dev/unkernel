@@ -48,7 +48,7 @@ import {createModuleReuse} from './module-reuse.mjs';
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, moduleReuse} = {}) {
-  if (moduleReuse !== undefined && moduleReuse !== 'observe' && moduleReuse !== 'repeat')
+  if (moduleReuse !== undefined && moduleReuse !== 'observe' && moduleReuse !== 'repeat' && moduleReuse !== 'tiered')
     throw new TypeError('invalid module reuse mode');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
@@ -322,7 +322,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         try { ticket = reuse.lookup(bytes); } catch { reuse.lookupFailed(); }
       }
       const compiled = ticket?.module ?? (reuse
-        ? reuse.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
+        ? reuse.construct(ticket?.bytes ?? bytes, ticket) : new WebAssembly.Module(bytes));
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -333,7 +333,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
               !(tailChaining && name === 'WafexResolveTailTarget') &&
               !(hoistFastMem && FASTMEM_IMPORTS.includes(name)))
             throw Error(`import env.${name} is not an approved general ExternalMM helper`);
-      const instance = instantiateBlock(compiled);
+      const instance = reuse ? reuse.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
       table.set(key, run);

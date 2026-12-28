@@ -30,7 +30,7 @@ export interface WafexRuntime {
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
 	/** Optional per-VM module diagnostics or reuse after a repeated installation. */
-	moduleReuse?: "observe" | "repeat";
+	moduleReuse?: "observe" | "repeat" | "tiered";
 }
 
 export interface WasysBackendOptions {

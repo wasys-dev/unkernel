@@ -10,6 +10,14 @@ const MAX_MODULES = 512;
 const MAX_MODULE_BYTES = 4 * 1024 * 1024;
 const MAX_BUCKET = 4;
 const MAX_GHOST = 4096;
+// Conservative experimental thresholds. Both independent constructions must
+// exceed the wall-time threshold before a repeated module is retained.
+const MIN_TIER_BYTES = 2048;
+const MIN_TIER_BUILD_MS = 0.1;
+
+function sizeClass(n) {
+  return n < 512 ? 0 : n < MIN_TIER_BYTES ? 1 : n < 8192 ? 2 : 3;
+}
 
 function hashBytes(bytes) {
   const length = bytes.byteLength;
@@ -39,12 +47,15 @@ function now() {
 }
 
 export function createModuleReuse(mode) {
-  if (mode !== 'observe' && mode !== 'repeat') throw TypeError('invalid module reuse mode');
+  if (!['observe', 'repeat', 'tiered'].includes(mode)) throw TypeError('invalid module reuse mode');
   const buckets = new Map(), lru = new Map(), modules = new Map(), ghost = new Map();
   const stats = {
     mode, lookups:0, exactRepeats:0, hits:0, misses:0, witnessMisses:0,
     hashCollisions:0, recentEvictionHashCandidates:0, bucketFull:0, oversized:0,
     constructs:0, constructFailures:0, lookupFailures:0, constructMs:0, promotions:0,
+    lookupMs:0, instantiations:0, instantiateFailures:0, instantiateMs:0,
+    byteComparisons:0, comparisonCandidateBytes:0, smallBypasses:0, cheapBypasses:0,
+    sizeClasses:Array.from({length:4}, () => ({lookups:0, repeats:0, constructs:0, constructMs:0})),
     witnessEvictions:0, moduleEvictions:0, entries:0, bytes:0,
     retainedModules:0, retainedBytes:0,
   };
@@ -60,19 +71,29 @@ export function createModuleReuse(mode) {
     ghost.set(hash, true);
     if (ghost.size > MAX_GHOST) ghost.delete(ghost.keys().next().value);
   }
-  function evictWitness() {
-    const e = lru.keys().next().value;
-    if (!e) return false;
-    lru.delete(e);
-    dropModule(e, true);
+  function removeWitness(e, evicted) {
+    if (!lru.delete(e)) return false;
+    dropModule(e, evicted);
     const bucket = buckets.get(e.hash);
     bucket.delete(e);
     if (!bucket.size) buckets.delete(e.hash);
     --stats.entries;
     stats.bytes -= e.bytes.byteLength;
-    ++stats.witnessEvictions;
-    rememberGhost(e.hash);
+    if (evicted) {
+      ++stats.witnessEvictions;
+      rememberGhost(e.hash);
+    }
     return true;
+  }
+  function evictWitness() {
+    const e = lru.keys().next().value;
+    return e ? removeWitness(e, true) : false;
+  }
+  function equal(a, b) {
+    ++stats.byteComparisons;
+    // Upper bound on compared bytes, not a count of bytes read by memcmp.
+    stats.comparisonCandidateBytes += a.byteLength === b.byteLength ? a.byteLength : 0;
+    return sameBytes(a, b);
   }
   function touch(e) {
     lru.delete(e);
@@ -80,7 +101,20 @@ export function createModuleReuse(mode) {
     if (modules.delete(e)) modules.set(e, true);
   }
   function lookup(input) {
+    const start = now();
+    try { return lookupImpl(input); }
+    finally { stats.lookupMs += Math.max(0, now() - start); }
+  }
+  function lookupImpl(input) {
     ++stats.lookups;
+    const group = stats.sizeClasses[sizeClass(input.byteLength)];
+    ++group.lookups;
+    // Small modules never incur hashing, copying, or full-byte comparison.
+    if (mode === 'tiered' && input.byteLength < MIN_TIER_BYTES) {
+      ++stats.smallBypasses;
+      ++stats.misses;
+      return null;
+    }
     if (input.byteLength > MAX_BYTES) {
       ++stats.oversized;
       ++stats.misses;
@@ -93,9 +127,10 @@ export function createModuleReuse(mode) {
     const bucket = buckets.get(hash);
     if (bucket) {
       for (const e of bucket) {
-        if (!sameBytes(e.bytes, bytes)) continue;
+        if (!equal(e.bytes, bytes)) continue;
         touch(e);
         ++stats.exactRepeats;
+        ++group.repeats;
         if (e.module) ++stats.hits;
         else ++stats.misses;
         return {entry:e, bytes:e.bytes, module:e.module, hash};
@@ -113,8 +148,10 @@ export function createModuleReuse(mode) {
     // Copy before instantiation can invoke any host code.
     return {entry:null, bytes:shared(input) ? bytes : owned(bytes), hash};
   }
-  function construct(bytes) {
+  function construct(bytes, ticket) {
     ++stats.constructs;
+    const group = stats.sizeClasses[sizeClass(bytes.byteLength)];
+    ++group.constructs;
     const start = now();
     try {
       return new WebAssembly.Module(bytes);
@@ -122,12 +159,22 @@ export function createModuleReuse(mode) {
       ++stats.constructFailures;
       throw error;
     } finally {
-      stats.constructMs += Math.max(0, now() - start);
+      const elapsed = Math.max(0, now() - start);
+      stats.constructMs += elapsed;
+      group.constructMs += elapsed;
+      if (ticket && mode === 'tiered') ticket.constructMs = elapsed;
     }
+  }
+  function instantiate(module, instantiateBlock) {
+    ++stats.instantiations;
+    const start = now();
+    try { return instantiateBlock(module); }
+    catch (error) { ++stats.instantiateFailures; throw error; }
+    finally { stats.instantiateMs += Math.max(0, now() - start); }
   }
   function promote(e, module) {
     const size = e.bytes.byteLength;
-    if (mode !== 'repeat' || size > MAX_MODULE_BYTES || e.module) return;
+    if ((mode !== 'repeat' && mode !== 'tiered') || size > MAX_MODULE_BYTES || e.module) return;
     while (modules.size >= MAX_MODULES || stats.retainedBytes + size > MAX_MODULE_BYTES) {
       const old = modules.keys().next().value;
       if (!old) return;
@@ -142,6 +189,11 @@ export function createModuleReuse(mode) {
   function publish(ticket, module) {
     if (!ticket || ticket.skip) return;
     const e = ticket.entry;
+    if (mode === 'tiered' && !e?.module && !(ticket.constructMs >= MIN_TIER_BUILD_MS)) {
+      ++stats.cheapBypasses;
+      if (e) removeWitness(e, false);
+      return;
+    }
     if (e) {
       // Instantiation can call host code. Never resurrect an evicted entry.
       if (lru.has(e)) promote(e, module);
@@ -155,7 +207,7 @@ export function createModuleReuse(mode) {
     let bucket = buckets.get(hash);
     if (bucket) {
       for (const current of bucket) {
-        if (sameBytes(current.bytes, bytes)) {
+        if (equal(current.bytes, bytes)) {
           promote(current, module);
           return;
         }
@@ -178,8 +230,8 @@ export function createModuleReuse(mode) {
     ghost.clear();
     stats.entries = stats.bytes = stats.retainedModules = stats.retainedBytes = 0;
   }
-  return {lookup, construct, publish, clear, lookupFailed:() => ++stats.lookupFailures,
-    snapshot:() => ({...stats})};
+  return {lookup, construct, instantiate, publish, clear, lookupFailed:() => ++stats.lookupFailures,
+    snapshot:() => ({...stats, sizeClasses:stats.sizeClasses.map(group => ({...group}))})};
 }
 
 // Count outputs of the existing compiler separately from JS Module creation.
