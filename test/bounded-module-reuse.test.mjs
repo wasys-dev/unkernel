@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createBoundedModuleReuse} from '../js/trackb/bounded-module-reuse.mjs';
+import {createSlotHost} from '../js/trackb/slot_host.mjs';
+
+const core = Uint8Array.from([
+  0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,
+  7,7,1,3,114,117,110,0,0, 10,4,1,2,0,11,
+]);
+function withCustomByte(value) {
+  const bytes = new Uint8Array(core.length + 4);
+  bytes.set(core);
+  bytes.set([0, 2, 0, value], core.length);
+  assert(WebAssembly.validate(bytes));
+  return bytes;
+}
+
+function makeSlotHost(allowModuleReuse = true) {
+  const memory = new WebAssembly.Memory({initial: 1});
+  const trap = () => {};
+  const table = {length: 1, value: trap,
+    get() { return this.value; }, set(_, value) { this.value = value; }};
+  const host = createSlotHost({table, memory, slotFns: [0], allowModuleReuse,
+    instantiateMemoryBlock(module) { return new WebAssembly.Instance(module); }});
+  return {host, memory, table, trap};
+}
+
+test('reuses only an exact byte match and compiles a one-byte mutation anew', () => {
+  const {host, memory, table, trap} = makeSlotHost();
+  const firstBytes = withCustomByte(1);
+  const changedBytes = withCustomByte(2); // Exactly one byte differs at the same guest address.
+  const input = new Uint8Array(memory.buffer, 128, firstBytes.byteLength);
+  input.set(firstBytes);
+  const installAndFree = () => {
+    assert.equal(host.imports.kw_host_jit_compile(128, input.byteLength, 0, 0), 0);
+    assert.notEqual(table.get(0), trap);
+    host.imports.kw_host_jit_free(0);
+    assert.equal(table.get(0), trap);
+  };
+
+  installAndFree();
+  installAndFree();
+  let stats = host.stats().boundedModuleReuse;
+  assert.equal(stats.constructs, 1, 'the exact repeat calls new WebAssembly.Module once');
+  assert.equal(stats.hits, 1);
+
+  input.set(changedBytes);
+  installAndFree();
+  stats = host.stats().boundedModuleReuse;
+  assert.equal(stats.constructs, 2, 'one changed byte forces a fresh WebAssembly.Module');
+  assert.equal(stats.hits, 1);
+  assert.equal(stats.misses, 2);
+
+  host.assertShutdown();
+  const closed = host.stats();
+  assert.equal(closed.activeSlots, 0);
+  assert.equal(closed.installs, closed.releases);
+  assert.equal(closed.boundedModuleReuse.entries, 0);
+  assert.equal(closed.boundedModuleReuse.bytes, 0);
+  assert.equal(closed.boundedModuleReuse.clears, 1);
+  assert.equal(closed.boundedModuleReuse.clearedEntries, 2);
+});
+
+test('LRU eviction enforces both configured caps and refreshes a hit', () => {
+  const cache = createBoundedModuleReuse({maxEntries: 2, maxBytes: 256, maxSingleBytes: 128});
+  const compile = bytes => {
+    const ticket = cache.lookup(bytes);
+    if (ticket.module) return ticket.module;
+    const module = cache.construct(ticket, bytes);
+    cache.publish(ticket, module);
+    return module;
+  };
+  const a = withCustomByte(10);
+  const b = withCustomByte(11);
+  const c = withCustomByte(12);
+  const moduleA = compile(a);
+  compile(b);
+  assert.equal(compile(a), moduleA, 'a lookup moves A to most-recently-used');
+  compile(c);
+
+  const stats = cache.snapshot();
+  assert.equal(stats.entries, 2);
+  assert.equal(stats.evictions, 1);
+  assert(stats.entries <= stats.maxEntries);
+  assert(stats.bytes <= stats.maxBytes);
+  assert.equal(cache.lookup(a).module, moduleA);
+  assert.equal(cache.lookup(b).module, undefined, 'B was the least-recently-used entry');
+  assert.throws(() => createBoundedModuleReuse({maxEntries: 257}), RangeError);
+});
+
+test('module reuse stays disabled unless explicitly requested', () => {
+  const {host} = makeSlotHost(false);
+  assert.equal(host.stats().boundedModuleReuse, undefined);
+  host.assertShutdown();
+});

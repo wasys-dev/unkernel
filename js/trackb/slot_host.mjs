@@ -28,6 +28,7 @@
 //     outside the managed pool throws loudly and bumps freeRejects.
 //
 import {createModuleGhost} from './module-ghost.mjs';
+import {createBoundedModuleReuse} from './bounded-module-reuse.mjs';
 
 // wasm64 tables are i64-indexed: every table.get/table.set takes BigInt.
 
@@ -47,9 +48,13 @@ import {createModuleGhost} from './module-ghost.mjs';
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse} = {}) {
+  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
+  if (typeof allowModuleReuse !== 'boolean')
+    throw new TypeError('allowModuleReuse must be a boolean when provided');
+  if (allowModuleReuse && moduleReuse !== undefined)
+    throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
   const resolveExports = () => {
     const k = typeof kernel === 'function' ? kernel() : kernel;
     if (!k) return null;
@@ -81,7 +86,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, moduleReuse});
+                           fastInstantiate, validateImports, moduleReuse, allowModuleReuse});
     host.collected = collected;
     return host;
   };
@@ -92,7 +97,11 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
               kw_host_jit_free: delegate('kw_host_jit_free')},
     // A VM that never installed a block has no host slots to release.
     assertShutdown: () => host?.assertShutdown(),
-    stats: () => host?.stats() ?? { ...(moduleReuse ? {moduleReuse:{mode:moduleReuse}} : {}) },
+    stats: () => host?.stats() ?? {
+      ...(moduleReuse ? {moduleReuse:{mode:moduleReuse}} : {}),
+      ...(allowModuleReuse ? {boundedModuleReuse:{enabled:true, entries:0, bytes:0,
+        maxEntries:256, maxBytes:1024 * 1024, maxSingleBytes:64 * 1024}} : {}),
+    },
     getHost: build,
     collect: () => build().collected,
   };
@@ -165,8 +174,13 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse}) {
+  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false}) {
+  if (typeof allowModuleReuse !== 'boolean')
+    throw new TypeError('allowModuleReuse must be a boolean when provided');
+  if (allowModuleReuse && moduleReuse !== undefined)
+    throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
   const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
+  const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse() : null;
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -316,11 +330,14 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       // Keep direct Uint8Array(buffer, ptr, len) view (measured faster than subarray in C2 W75).
       const bytes = new Uint8Array(memory.buffer, ptrIdx, lenIdx);
       let ticket = null;
-      if (moduleHost) {
+      if (boundedModuleHost) {
+        try { ticket = boundedModuleHost.lookup(bytes); } catch { boundedModuleHost.lookupFailed(); }
+      } else if (moduleHost) {
         try { ticket = moduleHost.lookup(bytes); } catch { moduleHost.lookupFailed(); }
       }
-      const compiled = ticket?.module ?? (moduleHost
-        ? moduleHost.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
+      const compiled = ticket?.module ?? (boundedModuleHost && ticket
+        ? boundedModuleHost.construct(ticket, bytes)
+        : moduleHost ? moduleHost.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -345,6 +362,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       ++installs;
       if (moduleHost && ticket && !ticket.module) {
         try { moduleHost.publish(ticket, compiled); } catch { /* optional cache only */ }
+      }
+      if (boundedModuleHost && ticket && !ticket.module) {
+        try { boundedModuleHost.publish(ticket, compiled); } catch { /* optional cache only */ }
       }
       return 0;
     } catch (err) {
@@ -416,12 +436,17 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     errors,
     general,
     stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent,
-      ...(moduleHost ? {moduleReuse:moduleHost.snapshot()} : {})}),
+      ...(moduleHost ? {moduleReuse:moduleHost.snapshot()} : {}),
+      ...(boundedModuleHost ? {
+        activeSlots: contiguous ? fastLiveCount : liveMap.size,
+        boundedModuleReuse: boundedModuleHost.snapshot(),
+      } : {})}),
     // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
       moduleHost?.clear();
+      boundedModuleHost?.clear();
     },
   };
 }
