@@ -30,7 +30,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     twoPage:true, branchHints:hybrid, expanded:hybrid,
   });
   const backend = linked?.imports ?? imports;
-  const memo = hybrid ? createCirMemo({expanded:true}) : null;
+  const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
   const bridge = hybrid && createColdBridge({
     compiler, memory, kernelExports, memo, trialEnabled:true, probe:true,
     timingEnabled:false, linkedFallback:backend.compile_snapshot,
