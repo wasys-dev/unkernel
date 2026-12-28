@@ -82,7 +82,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   let markers, markerCountTotal=0, markerCallbacks=0, markerBatchExpected=false, markerBatchReceived=false,
     accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
-    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=branchPage, busy=false, closed=false, requests=0;
+    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=branchPage, requestPC=false, busy=false, closed=false, requests=0;
   const operations = new Set();
   assert(typeof compilerMem32 === 'boolean');
   const memory = compilerMem32
@@ -207,7 +207,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         put(a,pc);
         const mode = (hasMemory?2:+dispatch) | (wantTailChain?0x100:0) | (wantMem32?0x200:0) |
           (wantHoistFastMem?0x400:0) | (wantElideBudget?0x800:0) | (wantMultiblock?0x1000:0) | (wantInlineTlb?0x2000:0) | (wantCompat32?0x4000:0) |
-          (!trackOperations?0x8000:0) | (wantBranchPage?0x01000000:0);
+          (!trackOperations?0x8000:0) | (wantBranchPage?0x01000000:0) | (requestPC?0x02000000:0);
         [count,pages,input.length,mode].forEach((v,i)=>view().setUint32(a+8+4*i,v,true));
         bytes(a+24,input.length).set(input);
       },
@@ -250,7 +250,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const api = {
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
-      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
+      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage, linkedPC=false}={}) {
       assert(!closed && !busy);
       assert(typeof coldProbe === 'boolean');
       assert(typeof coldReadOnly === 'boolean');
@@ -292,6 +292,10 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 256);
       assert(Number.isSafeInteger(memoryPages) && memoryPages > 0 && memoryPages <= 262144);
       pc=address; input=snapshot; count=limit; pages=memoryPages; wantTailChain=tailChaining;
+      assert(!linkedPC || (!coldTrial && !callCompat32 && !callInlineTlb && !callElideBudget &&
+        dispatch && generalExternal && callMem32 && callMultiblock && tailChaining &&
+        callHoist && callBranchPage && typeof e.WafexGetLinkedPCOffsetV1 === 'function'));
+      requestPC=linkedPC;
       wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=callBranchPage;
       operations.clear();
       markers=captureMarkers?[]:undefined;
@@ -386,6 +390,11 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         }
         const block=hasMemory ? adaptMemoryBlock(result.block,pages,sharedMemory,{general:generalExternal,tailChaining:wantTailChain,mem32Table32:wantMem32})
                            : adaptRegisterBlock(result.block,pages);
+        if (linkedPC) {
+          const exitOffset = e.WafexGetLinkedPCOffsetV1();
+          assert(typeof exitOffset === 'bigint' && exitOffset >= -4095n && exitOffset <= 4095n);
+          return {block, telemetry:result.telemetry, exitOffset};
+        }
         return {block,telemetry:result.telemetry};
       } catch (err) {
         if (inWasm || err instanceof WebAssembly.RuntimeError) {
@@ -396,6 +405,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         busy=false;
         wantTailChain=false;
         wantBranchPage=false;
+        requestPC=false;
         input=result=undefined;
         markerBatchExpected=false;
         markerBatchReceived=false;
@@ -451,16 +461,29 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
     tailChaining: true, mem32Table32: true,
   };
   let requested = 0n;
-  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage) {
+  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage, staged=false) {
     const bytes = new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
-    const result = compiler.compile(pc, bytes, Math.min(64, offset(limit)),
-      mem.buffer.byteLength / 65536, {...options, branchPage});
+    const policy = compiler.linkedPCPolicy;
+    const count = Math.min(64, offset(limit));
+    const pages = mem.buffer.byteLength / 65536;
+    const key = policy && branchPage && !staged && count > 1 &&
+        pc > 0n && pc < (1n << 47n) && bytes.length <= 4096 - Number(pc & 4095n)
+      ? {pc, input:bytes, limit:count, pages} : null;
+    const result = compiler.compile(pc, bytes, count, pages, {...options, branchPage, linkedPC:!!key});
     if (result.needPage !== undefined) return -1;
     if (result.needBranchPage !== undefined) {
       requested = result.needBranchPage;
       return 5;
     }
     if (result.block.length > offset(capacity)) return 0;
+    if (key && result.exitOffset) {
+      const consumed = compiler.getLastDecodedBytes();
+      const dest = (pc & 4095n) + result.exitOffset;
+      if (dest < 0n || dest >= 4096n || consumed <= 0 || consumed > bytes.length)
+        throw new Error('Invalid single-page proof returned by the compiler');
+      policy.compare(key, {wasm:result.block, decoded:result.telemetry.decoded,
+        consumed, exitOffset:result.exitOffset});
+    }
     new Uint8Array(mem.buffer, offset(output), result.block.length).set(result.block);
     new DataView(mem.buffer).setUint32(offset(countPtr), result.telemetry.decoded, true);
     return result.block.length;
@@ -491,7 +514,7 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       try {
         // The staging buffer can overlap the output region.
         compiler.stageBranchPage(pageBase, new Uint8Array(mem.buffer, offset(pagePtr), Number(pageLen)).slice());
-        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, true);
+        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, true, true);
       } finally {
         compiler.clearBranchPage();
       }

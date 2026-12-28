@@ -3,6 +3,7 @@
 // publication under the current mapping, and promotion of hot blocks.
 import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
+import {createLinkedPCShadow} from './linked-pc-shadow.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -21,7 +22,9 @@ export function checkRuntime(kernel, compiler, mode) {
 
 export function createExecution(mode, compiler, createImports, memory, kernelExports) {
   let calls = 0;
+  const policy = createLinkedPCShadow();
   const observed = Object.create(compiler, {
+    linkedPCPolicy: {value:policy},
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
   const imports = createImports(observed, memory);
@@ -55,6 +58,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       }} : {}),
     },
     release() {
+      policy.clear();
       memo?.clear();
       linked?.snapshot.clear();
     },
@@ -62,7 +66,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, pcShadow:policy.snapshot(), stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};
