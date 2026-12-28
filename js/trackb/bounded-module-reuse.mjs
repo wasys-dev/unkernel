@@ -7,15 +7,26 @@ const HARD_MAX_ENTRIES = 2048;
 const HARD_MAX_BYTES = 8 * 1024 * 1024;
 const HARD_MAX_SINGLE_BYTES = 64 * 1024;
 
-function hashBytes(bytes) {
-  let hash = 0x811c9dc5 ^ bytes.byteLength;
-  for (let i = 0; i < bytes.byteLength; ++i)
-    hash = Math.imul(hash ^ bytes[i], 0x01000193) >>> 0;
-  return hash.toString(16).padStart(8, '0');
+// Keys never leave this cache. Native byte order is fine, and a bucket
+// match always requires an exact comparison, including the final 0–3 bytes.
+function bucketKey(words, bytes, length) {
+  let key = 0x811c9dc5 ^ length;
+  const count = length >>> 2;
+  for (let i = 0; i < count; ++i)
+    key = Math.imul(key ^ words[i], 0x01000193);
+  for (let i = count * 4; i < length; ++i)
+    key = Math.imul(key ^ bytes[i], 0x01000193);
+  return key;
 }
 
-function equalBytes(left, right) {
-  return left.byteLength === right.byteLength && sameBytes(left, right);
+function matches(entry, words, bytes, length) {
+  if (entry.bytes.length !== length) return false;
+  const stored = entry.words;
+  for (let i = 0; i < stored.length; ++i)
+    if (stored[i] !== words[i]) return false;
+  for (let i = stored.length * 4; i < length; ++i)
+    if (entry.bytes[i] !== bytes[i]) return false;
+  return true;
 }
 
 function positiveLimit(value, name, hardMax) {
@@ -37,6 +48,10 @@ export function createBoundedModuleReuse({
 
   const buckets = new Map();
   const lru = new Map();
+  // Snapshot shared or unaligned input once. Scratch stays local to this
+  // synchronous lookup; only misses need storage that outlives the call.
+  const scratch = new Uint8Array(maxSingleBytes);
+  const words = new Uint32Array(scratch.buffer, 0, maxSingleBytes >>> 2);
   const stats = {
     enabled: true,
     lookups: 0,
@@ -69,35 +84,32 @@ export function createBoundedModuleReuse({
   function lookup(input) {
     ++stats.lookups;
     if (!(input instanceof Uint8Array)) throw new TypeError('module bytes must be a Uint8Array');
-    if (input.byteLength > maxSingleBytes) {
+    const length = input.byteLength;
+    if (length > maxSingleBytes) {
       ++stats.misses;
       ++stats.oversized;
       return {cacheable: false, bytes: null};
     }
 
-    // Own the exact bytes that will be compiled on a miss. This also gives a
-    // stable snapshot when the source is backed by SharedArrayBuffer.
-    let bytes;
     try {
-      bytes = new Uint8Array(input.byteLength);
-      bytes.set(input);
+      scratch.set(input);
     } catch {
       ++stats.lookupFailures;
       ++stats.misses;
       return {cacheable: false, bytes: null};
     }
-    const hash = hashBytes(bytes);
+    const hash = bucketKey(words, scratch, length);
     const bucket = buckets.get(hash);
     if (bucket) for (const entry of bucket) {
       ++stats.fullComparisons;
-      stats.comparisonBytes += bytes.byteLength;
-      if (!equalBytes(entry.bytes, bytes)) continue;
+      stats.comparisonBytes += length;
+      if (!matches(entry, words, scratch, length)) continue;
       ++stats.hits;
       touch(entry);
       return {module: entry.module, cacheable: false, bytes: null};
     }
     ++stats.misses;
-    return {hash, cacheable: true, bytes};
+    return {hash, cacheable: true, bytes: scratch.slice(0, length)};
   }
 
   function construct(ticket, fallbackBytes) {
@@ -136,7 +148,7 @@ export function createBoundedModuleReuse({
     if (bucket) for (const entry of bucket) {
       ++stats.fullComparisons;
       stats.comparisonBytes += bytes.byteLength;
-      if (!equalBytes(entry.bytes, bytes)) continue;
+      if (!sameBytes(entry.bytes, bytes)) continue;
       touch(entry);
       return false;
     }
@@ -144,7 +156,8 @@ export function createBoundedModuleReuse({
       if (!evictOldest()) return false;
     bucket = buckets.get(hash);
     if (!bucket) buckets.set(hash, bucket = new Set());
-    const entry = {hash, bytes, module};
+    const entry = {hash, bytes, module,
+      words: new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2)};
     bucket.add(entry);
     lru.set(entry, true);
     ++stats.entries;
@@ -160,6 +173,7 @@ export function createBoundedModuleReuse({
     ++stats.clears;
     buckets.clear();
     lru.clear();
+    scratch.fill(0);
     stats.entries = 0;
     stats.bytes = 0;
   }

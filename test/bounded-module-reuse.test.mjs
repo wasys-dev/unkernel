@@ -106,6 +106,35 @@ test('LRU eviction enforces both configured caps and refreshes a hit', () => {
   assert.throws(() => createBoundedModuleReuse({maxEntries: 2049}), RangeError);
 });
 
+test('shared input, intervening lookups and every tail length preserve exact miss tickets', () => {
+  const cache = createBoundedModuleReuse({maxSingleBytes: 63});
+  const storage = new SharedArrayBuffer(80);
+  for (let n = 0; n < 4; ++n) {
+    const view = new Uint8Array(storage, 3, core.length + 4 + n);
+    view.set(core);
+    view.set([0, 2 + n, 0, 42], core.length);
+    const saved = view.slice();
+    const ticket = cache.lookup(view);
+    view[view.length - 1] ^= 1;
+    const changed = cache.lookup(view);
+    assert.deepEqual(ticket.bytes, saved);
+    const original = cache.construct(ticket);
+    const other = cache.construct(changed);
+    assert(cache.publish(changed, other));
+    assert(cache.publish(ticket, original));
+    assert.equal(cache.lookup(view).module, other);
+    view.set(saved);
+    assert.equal(cache.lookup(view).module, original);
+    for (const offset of [0, 4, view.length - 2]) {
+      view[offset] ^= 1;
+      assert.notEqual(cache.lookup(view).module, original);
+      view[offset] ^= 1;
+    }
+  }
+  cache.clear();
+  assert.equal(cache.lookup(core).module, undefined);
+});
+
 test('module reuse stays disabled unless explicitly requested', () => {
   const {host} = makeSlotHost(false);
   assert.equal(host.stats().boundedModuleReuse, undefined);
