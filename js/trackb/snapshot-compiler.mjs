@@ -57,7 +57,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     memoryProvider=externalMM?'external':'none',sharedMemory=false,
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
     hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,branchPage=false,
-    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true}={}) {
+    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true,observeWasmOutputs=false}={}) {
   assert(typeof observeWasmOutputs === 'boolean');
   const outputObserver = observeWasmOutputs ? createWasmOutputObserver() : null;
   let observeCurrent = false, observedInput = null, observedStage = null, observerErrors = 0;
