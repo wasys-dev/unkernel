@@ -33,6 +33,8 @@ export interface WafexRuntime {
 	linkedPC?: "shadow" | "replay" | "replay-fast" | "replay-fast-hints";
 	/** Collect phase timings for a separate diagnostic run. */
 	linkedPCTiming?: boolean;
+	/** Experimental per-VM cap for owned translation payloads. */
+	linkedBudgetMiB?: 8 | 32 | 64;
 }
 
 export interface WasysBackendOptions {
@@ -229,7 +231,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 
 	const execution = pair ? policy.createExecution(pair.mode, compiler,
 		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports,
-		{linkedPC: pair.linkedPC, linkedPCTiming: pair.linkedPCTiming}) : null;
+		{linkedPC: pair.linkedPC, linkedPCTiming: pair.linkedPCTiming, linkedBudgetMiB: pair.linkedBudgetMiB}) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {

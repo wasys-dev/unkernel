@@ -59,6 +59,7 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
+  budgetMiB = expanded ? 32 : 8,
   shortBlocks = false,
   timing = null,
 } = {}) {
@@ -75,8 +76,9 @@ export function createLinkedMemo(imports, getMemory, {
   // requesting single-step execution still bypasses both lookups.
   const minDecoded = shortBlocks ? 1 : 2;
   let shortHits = 0;
-  const maxEntries = expanded ? 16384 : MAX_ENTRIES;
-  const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
+  if (![8, 32, 64].includes(budgetMiB)) throw new TypeError('Unsupported linked memo budget');
+  const maxEntries = MAX_ENTRIES * (budgetMiB / 8);
+  const maxPayloadBytes = MAX_PAYLOAD_BYTES * (budgetMiB / 8);
 
   const compileSinglePage = imports.compile_snapshot;
   const compileOwned = imports[compileOwnedSnapshot];
