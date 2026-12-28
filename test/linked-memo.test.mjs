@@ -544,6 +544,89 @@ assert.equal(expandedSnapshot.branchHintEntries, 3000);
 assert.ok(expandedSnapshot.bytes > 8 * 1024 * 1024);
 assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
 
+// A branch hint and a staged compilation retain the same first-page input
+// only when every byte and the compilation context match. Keep the hint
+// oldest so byte accounting is exercised as each owner is evicted.
+{
+  const mem = new WebAssembly.Memory({initial:2, maximum:4});
+  let consumed = 0;
+  let requested = 0n;
+  let stagedCalls = 0;
+  function finish(length, countPtr, outputPtr) {
+    new Uint8Array(mem.buffer, outputPtr, MODULE.byteLength).set(MODULE);
+    new DataView(mem.buffer).setUint32(countPtr, 2, true);
+    consumed = length;
+    return MODULE.byteLength;
+  }
+  const original = {
+    compile_snapshot(pc, ptr, length, countPtr, outputPtr) {
+      consumed = 0;
+      requested = 0n;
+      if (new Uint8Array(mem.buffer, ptr, length)[0] === 0xe2) {
+        requested = 0x9000n;
+        return 5;
+      }
+      return finish(length, countPtr, outputPtr);
+    },
+    compile_snapshot_2page(pc, ptr, length, base, pagePtr, pageLength, countPtr, outputPtr) {
+      ++stagedCalls;
+      consumed = 0;
+      requested = 0n;
+      return finish(length, countPtr, outputPtr);
+    },
+    take_consumed_bytes() { const n = consumed; consumed = 0; return n; },
+    get_requested_branch_page() { const n = requested; requested = 0n; return n; },
+  };
+  const {imports:link, snapshot:stats} = createLinkedMemo(original, () => mem,
+    {twoPage:true, branchHints:true});
+  const pc = 0x4400n;
+  const input = Uint8Array.from([0xe2, 2, 3, 4]);
+  const changed = Uint8Array.from([0xe2, 2, 3, 5]);
+  const page = new Uint8Array(PAGE_BYTES).fill(0x31);
+  const hint = () => compile(link, {pc, bytes:input}, mem);
+  const staged = bytes => compileTwoPage(link, {pc, bytes, pageBytes:page}, mem);
+  const sharedPayload = input.byteLength + 8 + PAGE_BYTES + MODULE.byteLength;
+
+  assert.equal(hint(), 5);
+  assert.equal(staged(input), MODULE.byteLength);
+  assert.equal(stats.sharedInputBytes, input.byteLength);
+  assert.equal(stats.bytes, sharedPayload, 'count the shared input once');
+
+  assert.equal(staged(changed), MODULE.byteLength);
+  assert.equal(stagedCalls, 2);
+  assert.equal(stats.sharedInputBytes, 0, 'same prefix with a different tail cannot share');
+  assert.equal(stats.bytes, sharedPayload + input.byteLength);
+  assert.equal(staged(input), MODULE.byteLength);
+  assert.equal(stats.sharedInputBytes, input.byteLength);
+  assert.equal(stats.bytes, sharedPayload);
+
+  const filler = Uint8Array.from([1, 2, 3, 4]);
+  for (let i = 0; i < stats.maxEntries - 1; ++i) {
+    assert.equal(compile(link, {pc:0x1000000n + BigInt(i) * 4096n, bytes:filler}, mem),
+      MODULE.byteLength);
+  }
+  assert.equal(stats.capacityEvictions, 1, 'the hint is the oldest owner');
+  assert.equal(stats.branchHintEntries, 0);
+  assert.equal(stats.twoPageEntries, 1);
+  assert.equal(stats.sharedInputBytes, 0);
+  const fillerPayload = filler.byteLength + MODULE.byteLength;
+  assert.equal(stats.bytes, PAGE_BYTES + MODULE.byteLength + input.byteLength +
+    (stats.maxEntries - 1) * fillerPayload, 'the remaining owner still pays for the input');
+
+  assert.equal(compile(link, {pc:0x2000000n, bytes:filler}, mem), MODULE.byteLength);
+  assert.equal(stats.capacityEvictions, 2);
+  assert.equal(stats.twoPageEntries, 0);
+  assert.equal(stats.bytes, stats.maxEntries * fillerPayload, 'last owner releases the input');
+
+  assert.equal(hint(), 5);
+  assert.equal(staged(input), MODULE.byteLength);
+  assert.equal(stats.sharedInputBytes, input.byteLength);
+  stats.clear();
+  assert.equal(stats.entries, 0);
+  assert.equal(stats.bytes, 0);
+  assert.equal(stats.sharedInputBytes, 0);
+}
+
 snapshot.clear();
 assert.equal(snapshot.entries, 0);
 assert.equal(snapshot.bytes, 0);

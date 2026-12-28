@@ -88,9 +88,14 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('branchHints requires get_requested_branch_page');
   }
   const entries = new Map();
+  // Intern only owned input snapshots with the same PC and compilation
+  // context. Guest views, output bytes and second-page snapshots stay private
+  // to their entries. The list is normally one snapshot per PC.
+  const inputHeads = new Map();
   let lruHead = null;
   let lruTail = null;
   let payloadBytes = 0;
+  let sharedInputBytes = 0;
   let hits = 0;
   let misses = 0;
   let bypasses = 0;
@@ -241,6 +246,40 @@ export function createLinkedMemo(imports, getMemory, {
     lruTail = entry;
   }
 
+  function retainMatchingInput(context, copy) {
+    for (let ref = inputHeads.get(context.pc); ref; ref = ref.next) {
+      if (ref.limit === context.limit && ref.pages === context.pages &&
+          equalViewToCopy(copy, ref.bytes)) {
+        ++ref.refs;
+        sharedInputBytes += ref.bytes.byteLength;
+        return ref;
+      }
+    }
+    return null;
+  }
+
+  function addInput(context, bytes) {
+    const next = inputHeads.get(context.pc) ?? null;
+    const ref = {pc: context.pc, limit: context.limit, pages: context.pages,
+      bytes, refs: 1, prev: null, next};
+    if (next) next.prev = ref;
+    inputHeads.set(context.pc, ref);
+    payloadBytes += bytes.byteLength;
+    return ref;
+  }
+
+  function releaseInput(ref) {
+    if (--ref.refs) {
+      sharedInputBytes -= ref.bytes.byteLength;
+      return;
+    }
+    if (ref.prev) ref.prev.next = ref.next;
+    else if (ref.next) inputHeads.set(ref.pc, ref.next);
+    else inputHeads.delete(ref.pc);
+    if (ref.next) ref.next.prev = ref.prev;
+    payloadBytes -= ref.bytes.byteLength;
+  }
+
   function removeEntry(key) {
     const entry = entries.get(key);
     if (!entry) return;
@@ -252,6 +291,7 @@ export function createLinkedMemo(imports, getMemory, {
     entry.prev = null;
     entry.next = null;
     payloadBytes -= entry.payloadBytes;
+    releaseInput(entry.inputRef);
     if (entry.kind === 'two-page') --twoPageEntryCount;
     if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
@@ -349,18 +389,28 @@ export function createLinkedMemo(imports, getMemory, {
 
   function insertEntry(key, kind, context, inputCopy, wasmBytes, decoded, consumed,
                        twoPageContext = null, pageCopy = null, requestedPage = null) {
-    const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
+    const payload = wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
       (requestedPage !== null ? 8 : 0);
-    if (payload > maxPayloadBytes) return;
+    if (inputCopy.byteLength + payload > maxPayloadBytes) return;
 
     removeEntry(key);
-    while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
-      if (!evictOldest()) return;
+    // Pin a matching input before eviction: its last entry may be evicted
+    // while making room for the new output. The pin is included in refs and
+    // stays charged in payloadBytes until it is released or attached below.
+    let inputRef = retainMatchingInput(context, inputCopy);
+    const extraInputBytes = inputRef ? 0 : inputCopy.byteLength;
+    while (entries.size >= maxEntries || payloadBytes + payload + extraInputBytes > maxPayloadBytes) {
+      if (!evictOldest()) {
+        if (inputRef) releaseInput(inputRef);
+        return;
+      }
     }
+    if (!inputRef) inputRef = addInput(context, inputCopy);
     const entry = {
       key,
       kind,
-      input: inputCopy,
+      input: inputRef.bytes,
+      inputRef,
       wasm: wasmBytes,
       decoded,
       consumed,
@@ -529,6 +579,8 @@ export function createLinkedMemo(imports, getMemory, {
   const snapshot = Object.freeze({
     get entries() { return entries.size; },
     get bytes() { return payloadBytes; },
+    // Logical input bytes saved by sharing; bytes reports retained payload once.
+    get sharedInputBytes() { return sharedInputBytes; },
     get hits() { return hits; },
     get misses() { return misses; },
     get bypasses() { return bypasses; },
@@ -565,9 +617,11 @@ export function createLinkedMemo(imports, getMemory, {
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
+      inputHeads.clear();
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
+      sharedInputBytes = 0;
       twoPageEntryCount = 0;
       branchHintEntryCount = 0;
       // Like the other counters, observations remain cumulative across clear.
