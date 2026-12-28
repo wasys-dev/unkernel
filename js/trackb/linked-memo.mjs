@@ -58,6 +58,8 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
+  shortBlocks = false,
+  singleStep = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -67,6 +69,9 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
+  if (typeof shortBlocks !== 'boolean' || typeof singleStep !== 'boolean')
+    throw new TypeError('shortBlocks and singleStep must be boolean');
+  let shortHits = 0, stepHits = 0, shortOutputs = 0, stepOutputs = 0;
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
@@ -135,7 +140,7 @@ export function createLinkedMemo(imports, getMemory, {
     const capacity = unsignedInteger(capacityArg);
     const limit = unsignedInteger(limitArg);
     if (pc === null || inputPtr === null || inputLength === null || countPtr === null ||
-        outputPtr === null || capacity === null || limit === null || limit <= 1 ||
+        outputPtr === null || capacity === null || limit === null || limit < (singleStep ? 1 : 2) ||
         inputLength === 0 || inputLength > MAX_SINGLE_PAGE_INPUT ||
         inputLength > PAGE_SIZE - Number(pc & 4095n)) return null;
 
@@ -286,6 +291,10 @@ export function createLinkedMemo(imports, getMemory, {
     pendingBranchPage = 0n;
     touch(entry);
     ++hits;
+    if (entry.decoded === 1) {
+      if (entry.limit === 1) ++stepHits;
+      else ++shortHits;
+    }
     if (twoPageContext) ++twoPageHits;
     return entry.wasm.byteLength;
   }
@@ -357,6 +366,24 @@ export function createLinkedMemo(imports, getMemory, {
     if (kind === 'branch-hint') ++branchHintEntryCount;
   }
 
+  // A one-instruction result from a normal trace is distinct from a
+  // one-instruction request (which suppresses branch-page discovery).
+  // Both replay only immutable output bytes under the current grant.
+  function singleKey(context) {
+    return context.limit === 1 ? -1n - context.pc : context.pc;
+  }
+
+  function admitDecoded(decoded, limit) {
+    if (decoded === 0 || decoded > limit) return false;
+    if (decoded > 1) return true;
+    if (limit === 1) {
+      ++stepOutputs;
+      return singleStep;
+    }
+    ++shortOutputs;
+    return shortBlocks;
+  }
+
   function compileSnapshot(...args) {
     clearPending();
     const branchContext = branchHints ? requestBranchHintContext(args) : null;
@@ -373,7 +400,7 @@ export function createLinkedMemo(imports, getMemory, {
     let inputCopy;
     let missReason;
     if (context) {
-      const hit = tryHit(context.pc, context);
+      const hit = tryHit(singleKey(context), context);
       if (typeof hit === 'number') return hit;
       missReason = hit;
       // Do this before the original import: its output region may alias input.
@@ -411,14 +438,14 @@ export function createLinkedMemo(imports, getMemory, {
       const data = new DataView(buffer);
       if (context.countPtr > buffer.byteLength - 4) return status;
       decoded = data.getUint32(context.countPtr, true);
-      if (decoded <= 1 || decoded > context.limit || pendingConsumedBytes <= 0 ||
+      if (!admitDecoded(decoded, context.limit) || pendingConsumedBytes <= 0 ||
           pendingConsumedBytes > context.inputLength) return status;
       output = new Uint8Array(buffer, context.outputPtr, length).slice();
     } catch {
       return status;
     }
     if (inputCopy.byteLength + output.byteLength > maxPayloadBytes) return status;
-    insertEntry(context.pc, 'single', context, inputCopy, output, decoded, pendingConsumedBytes);
+    insertEntry(singleKey(context), 'single', context, inputCopy, output, decoded, pendingConsumedBytes);
     return status;
   }
 
@@ -439,7 +466,7 @@ export function createLinkedMemo(imports, getMemory, {
       return status;
     }
 
-    const key = `two-page:${context.pc.toString(16)}:${context.pageBase.toString(16)}`;
+    const key = `${context.limit === 1 ? "step-" : ""}two-page:${context.pc.toString(16)}:${context.pageBase.toString(16)}`;
     const hit = tryHit(key, context, context);
     if (typeof hit === 'number') return hit;
     const missReason = hit;
@@ -465,7 +492,7 @@ export function createLinkedMemo(imports, getMemory, {
       const data = new DataView(buffer);
       if (context.countPtr > buffer.byteLength - 4) return status;
       decoded = data.getUint32(context.countPtr, true);
-      if (decoded <= 1 || decoded > context.limit || pendingConsumedBytes <= 0 ||
+      if (!admitDecoded(decoded, context.limit) || pendingConsumedBytes <= 0 ||
           pendingConsumedBytes > context.inputLength) return status;
       output = new Uint8Array(buffer, context.outputPtr, length).slice();
     } catch {
@@ -516,6 +543,12 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissTwoPageContentChanged() { return jitMissTwoPageContentChanged; },
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
+    get shortHits() { return shortHits; },
+    get shortOutputs() { return shortOutputs; },
+    get stepHits() { return stepHits; },
+    get stepOutputs() { return stepOutputs; },
+    get shortBlocks() { return shortBlocks; },
+    get singleStep() { return singleStep; },
     get capacityEvictions() { return capacityEvictions; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
