@@ -460,15 +460,43 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
     multiblock: true, hoistFastMem: true, inlineTlb: false,
     tailChaining: true, mem32Table32: true,
   };
-  let requested = 0n;
+  let requested = 0n, lastConsumed = 0, lastReplayed = false;
+  const replay = compiler.linkedPCReplay;
+  function resetResult() {
+    requested = 0n;
+    lastConsumed = 0;
+    lastReplayed = false;
+  }
+  function publish(mem, output, countPtr, block, decoded) {
+    // Validate both destinations before writing either one. The source and
+    // cached result are private copies, never live guest views.
+    const target = new Uint8Array(mem.buffer, offset(output), block.byteLength);
+    const count = new DataView(mem.buffer, offset(countPtr), 4);
+    target.set(block);
+    count.setUint32(0, decoded, true);
+    return block.byteLength;
+  }
   function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage, staged=false) {
     const bytes = new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
-    const policy = compiler.linkedPCPolicy;
+    const shadow = compiler.linkedPCPolicy;
     const count = Math.min(64, offset(limit));
     const pages = mem.buffer.byteLength / 65536;
-    const key = policy && branchPage && !staged && count > 1 &&
-        pc > 0n && pc < (1n << 47n) && bytes.length <= 4096 - Number(pc & 4095n)
+    // A force-step has limit 1. A staged branch is never eligible. The
+    // compiler independently proves relocatability; the kernel still closes
+    // its compile window and authorizes the current mapping before install.
+    const key = (shadow || replay) && branchPage && !staged && count > 1 &&
+        typeof pc === 'bigint' && pc > 0n && pc < (1n << 47n) && bytes.length &&
+        bytes.length <= 4096 - Number(pc & 4095n)
       ? {pc, input:bytes, limit:count, pages} : null;
+    if (key && replay) {
+      const hit = replay.lookup(key, offset(capacity));
+      if (hit) {
+        const length = publish(mem, output, countPtr, hit.wasm, hit.decoded);
+        lastConsumed = hit.consumed;
+        lastReplayed = true;
+        return length;
+      }
+    }
     const result = compiler.compile(pc, bytes, count, pages, {...options, branchPage, linkedPC:!!key});
     if (result.needPage !== undefined) return -1;
     if (result.needBranchPage !== undefined) {
@@ -476,33 +504,40 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       return 5;
     }
     if (result.block.length > offset(capacity)) return 0;
+    let consumed = 0, provenValue;
     if (key && result.exitOffset) {
-      const consumed = compiler.getLastDecodedBytes();
+      consumed = compiler.getLastDecodedBytes();
       const dest = (pc & 4095n) + result.exitOffset;
       if (dest < 0n || dest >= 4096n || consumed <= 0 || consumed > bytes.length)
         throw new Error('Invalid single-page proof returned by the compiler');
-      policy.compare(key, {wasm:result.block, decoded:result.telemetry.decoded,
-        consumed, exitOffset:result.exitOffset});
+      const value = {wasm:result.block, decoded:result.telemetry.decoded,
+        consumed, exitOffset:result.exitOffset};
+      if (shadow) shadow.compare(key, value);
+      provenValue = value;
+    } else if (replay) {
+      consumed = compiler.getLastDecodedBytes();
     }
-    new Uint8Array(mem.buffer, offset(output), result.block.length).set(result.block);
-    new DataView(mem.buffer).setUint32(offset(countPtr), result.telemetry.decoded, true);
-    return result.block.length;
+    const size = publish(mem, output, countPtr, result.block, result.telemetry.decoded);
+    if (replay && provenValue) replay.remember(key, provenValue);
+    lastConsumed = consumed;
+    return size;
   }
   return {
-    take_consumed_bytes: () => compiler.getLastDecodedBytes(),
+    take_consumed_bytes: replay ? () => lastConsumed : () => compiler.getLastDecodedBytes(),
+    ...(replay ? {snapshot_was_replayed: () => lastReplayed} : {}),
     get_requested_branch_page() {
       const page = requested;
       requested = 0n;
       return page;
     },
     compile_snapshot(pc, ptr, length, countPtr, output, capacity, limit) {
-      requested = 0n;
+      resetResult();
       const mem = getMemory();
       if (!mem) return 0;
       return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, traceBranches && limit > 1);
     },
     compile_snapshot_2page(pc, ptr, length, pageBase, pagePtr, pageLen, countPtr, output, capacity, limit, flags) {
-      requested = 0n;
+      resetResult();
       const mem = getMemory();
       if (!mem) return 0;
       const stage = (Number(flags) & branchFlag) !== 0;

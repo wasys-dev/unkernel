@@ -4,6 +4,7 @@
 import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
 import {createLinkedPCShadow} from './linked-pc-shadow.mjs';
+import {createLinkedPCReplay} from './linked-pc-replay.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -20,11 +21,15 @@ export function checkRuntime(kernel, compiler, mode) {
   }
 }
 
-export function createExecution(mode, compiler, createImports, memory, kernelExports) {
+export function createExecution(mode, compiler, createImports, memory, kernelExports, {linkedPC} = {}) {
+  if (linkedPC !== undefined && linkedPC !== 'shadow' && linkedPC !== 'replay')
+    throw Error('Unknown linked PC policy');
   let calls = 0;
-  const policy = createLinkedPCShadow();
+  const shadow = linkedPC === 'shadow' ? createLinkedPCShadow() : null;
+  const replay = linkedPC === 'replay' ? createLinkedPCReplay() : null;
   const observed = Object.create(compiler, {
-    linkedPCPolicy: {value:policy},
+    linkedPCPolicy: {value:shadow},
+    linkedPCReplay: {value:replay},
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
   const imports = createImports(observed, memory);
@@ -58,7 +63,8 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       }} : {}),
     },
     release() {
-      policy.clear();
+      shadow?.clear();
+      replay?.clear();
       memo?.clear();
       linked?.snapshot.clear();
     },
@@ -66,7 +72,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, pcShadow:policy.snapshot(), stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, pcShadow:shadow?.snapshot() ?? null, pcReplay:replay?.snapshot() ?? null, stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};

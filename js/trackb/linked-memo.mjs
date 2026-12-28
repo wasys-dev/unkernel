@@ -82,6 +82,7 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('twoPage memoization requires compile_snapshot_2page');
   }
   const takeConsumedBytes = imports.take_consumed_bytes;
+  const wasReplayed = imports.snapshot_was_replayed;
   const getRequestedBranchPage = imports.get_requested_branch_page;
   if (branchHints && typeof getRequestedBranchPage !== 'function') {
     throw new TypeError('branchHints requires get_requested_branch_page');
@@ -111,6 +112,7 @@ export function createLinkedMemo(imports, getMemory, {
   let jitMissOutputCapacity = 0;
   let jitMissOutputUnavailable = 0;
   let moduleOutputs = 0;
+  let replayedOutputs = 0;
   let branchRequests = 0;
   let capacityEvictions = 0;
   let pendingConsumedBytes = 0;
@@ -127,7 +129,10 @@ export function createLinkedMemo(imports, getMemory, {
       : 0n;
     const length = returnedLength(status);
     // This hook runs only on real compiler returns, never on memo hits.
-    if (length !== null && length >= 8) ++moduleOutputs;
+    if (length !== null && length >= 8) {
+      if (typeof wasReplayed === 'function' && Reflect.apply(wasReplayed, imports, [])) ++replayedOutputs;
+      else ++moduleOutputs;
+    }
     if (length === 5) ++branchRequests;
     // 5 requests a branch page. Negative/zero statuses and all control results
     // carry no reusable module or consumed-byte telemetry.
@@ -511,6 +516,7 @@ export function createLinkedMemo(imports, getMemory, {
     get shortHits() { return shortHits; },
     get shortBlocks() { return shortBlocks; },
     get moduleOutputs() { return moduleOutputs; },
+    get replayedOutputs() { return replayedOutputs; },
     get branchRequests() { return branchRequests; },
     get entries() { return entries.size; },
     get bytes() { return payloadBytes; },
