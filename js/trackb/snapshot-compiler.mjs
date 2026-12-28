@@ -18,7 +18,7 @@ function randomFillSync(target) {
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
 
 // CI experiment only: 3 = Pre-RA + reuse, 1 = Pre-RA only, 0 = off.
-const PRE_RA_CI_MODE = 0;
+const PRE_RA_CI_MODE = 1;
 const PRE_RA_STAT_NAMES = Object.freeze([
   'exportHits', 'exportDeclines', 'totalRARuns', 'totalFrontendDecodes',
   'reuseStores', 'reuseHits', 'reuseRejects', 'reuseInvalidations',
