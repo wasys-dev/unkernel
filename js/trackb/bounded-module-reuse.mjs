@@ -3,8 +3,8 @@ import {sameBytes} from './same-bytes.mjs';
 
 // The exact-byte cache is deliberately small. The byte budget limits retained
 // source snapshots as well as the number of V8 Module objects kept reachable.
-const HARD_MAX_ENTRIES = 256;
-const HARD_MAX_BYTES = 1024 * 1024;
+const HARD_MAX_ENTRIES = 2048;
+const HARD_MAX_BYTES = 8 * 1024 * 1024;
 const HARD_MAX_SINGLE_BYTES = 64 * 1024;
 
 function hashBytes(bytes) {

@@ -612,3 +612,40 @@ for (const shortBlocks of [false, true]) {
   assert.equal(mock.compiles, 2, 'the patched bytes become reusable after recompilation');
   assert.equal(snapshot.hits, 2);
 }
+
+// Optional diagnostics distinguish first visits, evicted/known PC lookups,
+// changed guest bytes, and the instruction-limit class without changing cache
+// behavior. The per-run PC set has an explicit cap.
+{
+  const diagnosticMemory = new WebAssembly.Memory({initial:2, maximum:4});
+  const mock = mockImports(diagnosticMemory);
+  const {imports, snapshot} = createLinkedMemo(mock.imports, () => diagnosticMemory,
+    {singleStepExactBytes:true, trackMissBreakdown:true, maxTrackedPcs:2});
+  const first = Uint8Array.of(0xe5, 2, 3, 4);
+  assert.equal(compile(imports, {pc:0x1111n, bytes:first, limit:1}, diagnosticMemory), MODULE.byteLength);
+  assert.equal(compile(imports, {pc:0x1111n, bytes:first, limit:1}, diagnosticMemory), MODULE.byteLength);
+  first[3] ^= 1;
+  assert.equal(compile(imports, {pc:0x1111n, bytes:first, limit:1}, diagnosticMemory), MODULE.byteLength);
+  assert.equal(compile(imports, {pc:0x2222n, bytes:first, limit:1}, diagnosticMemory), MODULE.byteLength);
+  assert.equal(compile(imports, {pc:0x3333n, bytes:first, limit:2}, diagnosticMemory), MODULE.byteLength);
+  const detail = snapshot.missBreakdown;
+  assert.equal(detail.uniquePcs, 2);
+  assert.equal(detail.uniquePcsSaturated, true);
+  assert.equal(detail.uniquePcMisses, 2);
+  assert.equal(detail.inputChangedMisses, 1, JSON.stringify(detail));
+  assert.equal(detail.limitOneMisses, 3);
+  assert.equal(detail.limitGreaterThanOneMisses, 1);
+  assert.equal(detail.limitOneRequests, 4);
+  assert.equal(detail.limitGreaterThanOneRequests, 1);
+  snapshot.resetMissBreakdown();
+  assert.deepEqual(snapshot.missBreakdown, {
+    uniquePcs:0, uniquePcsSaturated:false, uniquePcMisses:0, knownPcKeyMisses:0,
+    unclassifiedKeyMisses:0,
+    limitOneMisses:0, limitGreaterThanOneMisses:0, limitOneRequests:0,
+    limitGreaterThanOneRequests:0, limitOneBypasses:0, limitGreaterThanOneBypasses:0,
+    otherBypasses:0, keyAbsentMisses:0, inputChangedMisses:0,
+    contextChangedMisses:0, twoPageContentChangedMisses:0, outputCapacityMisses:0,
+    outputUnavailableMisses:0,
+  });
+  assert.equal(snapshot.missBreakdownEnabled, true);
+}

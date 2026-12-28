@@ -37,6 +37,8 @@ export interface WasysBackendOptions {
 	wafexRuntime?: WafexRuntime;
 	/** Keep a small, exact-byte-verified VM-local WebAssembly.Module LRU. Default: off. */
 	allowModuleReuse?: boolean;
+	/** Reuse idle Wasm instances only after bytecode state inspection proves them stateless. Default: off. */
+	allowInstanceReuse?: boolean;
 	/** Target guest architecture: "x86_64" (default Track B) or "arm64" (legacy kwemu). */
 	arch?: "x86_64" | "arm64";
 	/** Execution backend: "unkernel" (default in standalone SDK), "wasys" (if explicitly registered), or "auto". */
@@ -188,6 +190,10 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	const optsRec = opts as Record<string, unknown>;
 	if (opts.allowModuleReuse !== undefined && typeof opts.allowModuleReuse !== "boolean")
 		throw new TypeError("allowModuleReuse must be a boolean when provided");
+	if (opts.allowInstanceReuse !== undefined && typeof opts.allowInstanceReuse !== "boolean")
+		throw new TypeError("allowInstanceReuse must be a boolean when provided");
+	if (opts.allowInstanceReuse && !opts.allowModuleReuse)
+		throw new TypeError("allowInstanceReuse requires allowModuleReuse");
 	const pair = opts.wafexRuntime;
 	const [kernelBytes, initrdBytes, compilerBytes] = await Promise.all([
 		pair?.kernel ?? fetchVerifiedBytes(assetUrl(TRACK_B_PINNED_ASSETS.kernel32), TRACK_B_PINNED_ASSETS.kernel32.sha256, "x86_64/hybrid/kernel32.wasm", "unkernel-kernel", offline, signal, request),
@@ -213,6 +219,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		general: true,
 		moduleReuse: pair?.moduleReuse,
 		allowModuleReuse: opts.allowModuleReuse ?? false,
+		allowInstanceReuse: opts.allowInstanceReuse ?? false,
 		snapshotBlock: snapshotBlockMod,
 		memory: () => memory,
 		multiblock: true,
@@ -347,6 +354,11 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			configurable: true,
 			enumerable: true,
 			get: () => hostRuntime.stats().boundedModuleReuse ?? null,
+		});
+		if (opts.allowInstanceReuse) Object.defineProperty(rec, "instanceReuseStats", {
+			configurable: true,
+			enumerable: true,
+			get: () => hostRuntime.stats().instanceReuse ?? null,
 		});
 		const origExited = rec.exited as Promise<unknown> | undefined;
 		if (origExited && typeof origExited.then === "function") {

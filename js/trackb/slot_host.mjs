@@ -29,6 +29,7 @@
 //
 import {createModuleGhost} from './module-ghost.mjs';
 import {createBoundedModuleReuse} from './bounded-module-reuse.mjs';
+import {createBoundedInstanceReuse} from './instance-reuse.mjs';
 
 // wasm64 tables are i64-indexed: every table.get/table.set takes BigInt.
 
@@ -48,13 +49,18 @@ import {createBoundedModuleReuse} from './bounded-module-reuse.mjs';
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false} = {}) {
+  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
+  allowInstanceReuse = false, maxIdleInstances = 256} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   if (typeof allowModuleReuse !== 'boolean')
     throw new TypeError('allowModuleReuse must be a boolean when provided');
   if (allowModuleReuse && moduleReuse !== undefined)
     throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
+  if (typeof allowInstanceReuse !== 'boolean')
+    throw new TypeError('allowInstanceReuse must be a boolean when provided');
+  if (allowInstanceReuse && !allowModuleReuse)
+    throw new TypeError('allowInstanceReuse requires allowModuleReuse');
   const resolveExports = () => {
     const k = typeof kernel === 'function' ? kernel() : kernel;
     if (!k) return null;
@@ -86,7 +92,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, moduleReuse, allowModuleReuse});
+                           fastInstantiate, validateImports, moduleReuse, allowModuleReuse,
+                           allowInstanceReuse, maxIdleInstances});
     host.collected = collected;
     return host;
   };
@@ -100,7 +107,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
     stats: () => host?.stats() ?? {
       ...(moduleReuse ? {moduleReuse:{mode:moduleReuse}} : {}),
       ...(allowModuleReuse ? {boundedModuleReuse:{enabled:true, entries:0, bytes:0,
-        maxEntries:256, maxBytes:1024 * 1024, maxSingleBytes:64 * 1024}} : {}),
+        maxEntries:2048, maxBytes:8 * 1024 * 1024, maxSingleBytes:64 * 1024}} : {}),
+      ...(allowInstanceReuse ? {instanceReuse:{enabled:true, entries:0, maxEntries:maxIdleInstances}} : {}),
     },
     getHost: build,
     collect: () => build().collected,
@@ -174,13 +182,19 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false}) {
+  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
+  allowInstanceReuse = false, maxIdleInstances = 256}) {
   if (typeof allowModuleReuse !== 'boolean')
     throw new TypeError('allowModuleReuse must be a boolean when provided');
   if (allowModuleReuse && moduleReuse !== undefined)
     throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
+  if (typeof allowInstanceReuse !== 'boolean')
+    throw new TypeError('allowInstanceReuse must be a boolean when provided');
+  if (allowInstanceReuse && !allowModuleReuse)
+    throw new TypeError('allowInstanceReuse requires allowModuleReuse');
   const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
   const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse() : null;
+  const instanceHost = allowInstanceReuse ? createBoundedInstanceReuse({maxEntries:maxIdleInstances}) : null;
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -254,6 +268,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     : null;
   const fastTraps = contiguous ? new Array(poolSize) : null;
   const fastOcc = contiguous ? new Uint8Array(poolSize) : null;
+  const fastInstances = instanceHost && contiguous ? new Array(poolSize) : null;
+  const fastModules = instanceHost && contiguous ? new Array(poolSize) : null;
   let fastLiveCount = 0;
 
   const liveMap = contiguous ? null : new Map();  // fallback: slot -> {compiled, instance, trap}
@@ -348,13 +364,21 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
               !(tailChaining && name === 'WafexResolveTailTarget') &&
               !(hoistFastMem && FASTMEM_IMPORTS.includes(name)))
             throw Error(`import env.${name} is not an approved general ExternalMM helper`);
-      const instance = moduleHost ? moduleHost.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
+      const instance = instanceHost
+        ? instanceHost.acquire(compiled, bytes,
+          typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer,
+          module => moduleHost ? moduleHost.instantiate(module, instantiateBlock) : instantiateBlock(module))
+        : moduleHost ? moduleHost.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
       table.set(key, run);
       published = true;
       if (contiguous) {
         fastOcc[idx] = 1;
+        if (instanceHost) {
+          fastInstances[idx] = instance;
+          fastModules[idx] = compiled;
+        }
         ++fastLiveCount;
       } else {
         liveMap.set(slotIdx, {compiled, instance, trap});
@@ -405,6 +429,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         return;
       }
       table.set(key, trap);
+      if (instanceHost) {
+        instanceHost.release(fastModules[idx], fastInstances[idx]);
+        fastModules[idx] = undefined;
+        fastInstances[idx] = undefined;
+      }
       fastOcc[idx] = 0;
       --fastLiveCount;
       ++releases;
@@ -425,6 +454,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     }
     table.set(key, entry.trap);
     liveMap.delete(slotIdx);
+    instanceHost?.release(entry.compiled, entry.instance);
     ++releases;
   }
 
@@ -440,11 +470,13 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       ...(boundedModuleHost ? {
         activeSlots: contiguous ? fastLiveCount : liveMap.size,
         boundedModuleReuse: boundedModuleHost.snapshot(),
-      } : {})}),
+      } : {}),
+      ...(instanceHost ? {instanceReuse:instanceHost.snapshot()} : {})}),
     // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+      instanceHost?.clear();
       moduleHost?.clear();
       boundedModuleHost?.clear();
     },

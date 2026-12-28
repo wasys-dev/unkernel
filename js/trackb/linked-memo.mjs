@@ -60,6 +60,8 @@ export function createLinkedMemo(imports, getMemory, {
   expanded = false,
   shortBlocks = false,
   singleStepExactBytes = false,
+  trackMissBreakdown = false,
+  maxTrackedPcs = 65536,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -72,6 +74,10 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
   if (typeof singleStepExactBytes !== 'boolean')
     throw new TypeError('singleStepExactBytes must be a boolean');
+  if (typeof trackMissBreakdown !== 'boolean')
+    throw new TypeError('trackMissBreakdown must be a boolean');
+  if (!Number.isSafeInteger(maxTrackedPcs) || maxTrackedPcs < 1 || maxTrackedPcs > 1048576)
+    throw new RangeError('maxTrackedPcs must be an integer from 1 to 1048576');
   // Single-instruction snapshots remain bypassed unless their exact input
   // bytes are explicitly opted into the normal memo validation path.
   const minDecoded = shortBlocks || singleStepExactBytes ? 1 : 2;
@@ -118,6 +124,79 @@ export function createLinkedMemo(imports, getMemory, {
   let capacityEvictions = 0;
   let pendingConsumedBytes = 0;
   let pendingBranchPage = 0n;
+  const trackedPcs = trackMissBreakdown ? new Set() : null;
+  const missBreakdown = {
+    uniquePcs: 0,
+    uniquePcsSaturated: false,
+    uniquePcMisses: 0,
+    knownPcKeyMisses: 0,
+    unclassifiedKeyMisses: 0,
+    limitOneMisses: 0,
+    limitGreaterThanOneMisses: 0,
+    limitOneRequests: 0,
+    limitGreaterThanOneRequests: 0,
+    limitOneBypasses: 0,
+    limitGreaterThanOneBypasses: 0,
+    otherBypasses: 0,
+    keyAbsentMisses: 0,
+    inputChangedMisses: 0,
+    contextChangedMisses: 0,
+    twoPageContentChangedMisses: 0,
+    outputCapacityMisses: 0,
+    outputUnavailableMisses: 0,
+  };
+
+  function noteRequest(context) {
+    if (!trackedPcs) return false;
+    if (context.limit === 1) ++missBreakdown.limitOneRequests;
+    else ++missBreakdown.limitGreaterThanOneRequests;
+    if (trackedPcs.has(context.pc)) return false;
+    if (trackedPcs.size >= maxTrackedPcs) {
+      missBreakdown.uniquePcsSaturated = true;
+      return null;
+    }
+    trackedPcs.add(context.pc);
+    missBreakdown.uniquePcs = trackedPcs.size;
+    return true;
+  }
+
+  function noteMiss(context, reason, firstSeenPc) {
+    if (!trackedPcs) return;
+    if (context.limit === 1) ++missBreakdown.limitOneMisses;
+    else ++missBreakdown.limitGreaterThanOneMisses;
+    if (reason === 'key') {
+      ++missBreakdown.keyAbsentMisses;
+      if (firstSeenPc) ++missBreakdown.uniquePcMisses;
+      else if (firstSeenPc === false) ++missBreakdown.knownPcKeyMisses;
+      else ++missBreakdown.unclassifiedKeyMisses;
+    } else if (reason === 'input') ++missBreakdown.inputChangedMisses;
+    else if (reason === 'context') ++missBreakdown.contextChangedMisses;
+    else if (reason === 'page') ++missBreakdown.twoPageContentChangedMisses;
+    else if (reason === 'capacity') ++missBreakdown.outputCapacityMisses;
+    else if (reason === 'output') ++missBreakdown.outputUnavailableMisses;
+  }
+
+  function noteBypass(limitArg) {
+    if (!trackedPcs) return;
+    const limit = unsignedInteger(limitArg);
+    if (limit === 1) ++missBreakdown.limitOneBypasses;
+    else if (limit !== null && limit > 1) ++missBreakdown.limitGreaterThanOneBypasses;
+    else ++missBreakdown.otherBypasses;
+  }
+
+  function resetMissBreakdown() {
+    if (!trackedPcs) return;
+    trackedPcs.clear();
+    Object.assign(missBreakdown, {
+      uniquePcs:0, uniquePcsSaturated:false, uniquePcMisses:0, knownPcKeyMisses:0,
+      unclassifiedKeyMisses:0,
+      limitOneMisses:0, limitGreaterThanOneMisses:0, limitOneRequests:0,
+      limitGreaterThanOneRequests:0, limitOneBypasses:0, limitGreaterThanOneBypasses:0,
+      otherBypasses:0, keyAbsentMisses:0, inputChangedMisses:0,
+      contextChangedMisses:0, twoPageContentChangedMisses:0, outputCapacityMisses:0,
+      outputUnavailableMisses:0,
+    });
+  }
 
   function clearPending() {
     pendingConsumedBytes = 0;
@@ -389,15 +468,19 @@ export function createLinkedMemo(imports, getMemory, {
     }
     let inputCopy;
     let missReason;
+    let firstSeenPc = false;
     if (context) {
+      firstSeenPc = noteRequest(context);
       const hit = tryHit(context.pc, context);
       if (typeof hit === 'number') return hit;
       missReason = hit;
+      noteMiss(context, missReason, firstSeenPc);
       // Do this before the original import: its output region may alias input.
       inputCopy = context.input.slice();
       ++misses;
     } else {
       ++bypasses;
+      noteBypass(args[6]);
     }
     const branchInputCopy = branchContext ? (inputCopy ?? branchContext.input.slice()) : null;
 
@@ -451,15 +534,18 @@ export function createLinkedMemo(imports, getMemory, {
     if (!context) {
       ++bypasses;
       ++twoPageBypasses;
+      noteBypass(args[9]);
       const status = Reflect.apply(compileTwoPageOriginal, imports, args);
       captureAfterCall(status);
       return status;
     }
 
     const key = `two-page:${context.pc.toString(16)}:${context.pageBase.toString(16)}`;
+    const firstSeenPc = noteRequest(context);
     const hit = tryHit(key, context, context);
     if (typeof hit === 'number') return hit;
     const missReason = hit;
+    noteMiss(context, missReason, firstSeenPc);
 
     // Both views can overlap the output region. Snapshot before the original
     // call stages page 2 or writes the generated module.
@@ -539,9 +625,12 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
+    get missBreakdownEnabled() { return trackMissBreakdown; },
+    get missBreakdown() { return {...missBreakdown}; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
+    resetMissBreakdown,
     clear() {
       entries.clear();
       lruHead = null;

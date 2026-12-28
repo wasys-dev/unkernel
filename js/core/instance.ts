@@ -418,6 +418,10 @@ export interface CreateKernelOptions {
 	backend?: BackendName;
 	/** Use caller-supplied, trusted x86-64 modules in place of the pinned pair. */
 	wafexRuntime?: import("./wasys-backend.ts").WafexRuntime;
+	/** Keep an exact-byte-verified VM-local WebAssembly.Module cache. Default: off. */
+	allowModuleReuse?: boolean;
+	/** Reuse bounded idle instances only when their module bytecode has no private mutable state. Default: off. */
+	allowInstanceReuse?: boolean;
 	/** On-demand GPL asset resolution (custom `baseUrl`, per-asset overrides, `offline` mode). */
 	assets?: AssetResolverOptions;
 }

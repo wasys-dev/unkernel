@@ -2,11 +2,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createBoundedModuleReuse} from '../js/trackb/bounded-module-reuse.mjs';
+import {inspectInstanceReuse} from '../js/trackb/instance-reuse.mjs';
 import {createSlotHost} from '../js/trackb/slot_host.mjs';
 
 const core = Uint8Array.from([
   0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,
   7,7,1,3,114,117,110,0,0, 10,4,1,2,0,11,
+]);
+const stateful = Uint8Array.from([
+  0,97,115,109,1,0,0,0,
+  1,4,1,96,0,0,
+  3,2,1,0,
+  6,6,1,0x7f,1,0x41,0,0x0b,
+  7,7,1,3,114,117,110,0,0,
+  10,4,1,2,0,0x0b,
+]);
+const sharedMemoryBlock = Uint8Array.from([
+  0,97,115,109,1,0,0,0,
+  1,4,1,96,0,0,
+  2,16,1,3,101,110,118,6,109,101,109,111,114,121,2,7,1,2,
+  3,2,1,0,
+  7,7,1,3,114,117,110,0,0,
+  10,4,1,2,0,0x0b,
 ]);
 function withCustomByte(value) {
   const bytes = new Uint8Array(core.length + 4);
@@ -86,11 +103,107 @@ test('LRU eviction enforces both configured caps and refreshes a hit', () => {
   assert(stats.bytes <= stats.maxBytes);
   assert.equal(cache.lookup(a).module, moduleA);
   assert.equal(cache.lookup(b).module, undefined, 'B was the least-recently-used entry');
-  assert.throws(() => createBoundedModuleReuse({maxEntries: 257}), RangeError);
+  assert.throws(() => createBoundedModuleReuse({maxEntries: 2049}), RangeError);
 });
 
 test('module reuse stays disabled unless explicitly requested', () => {
   const {host} = makeSlotHost(false);
   assert.equal(host.stats().boundedModuleReuse, undefined);
+  assert.equal(host.stats().instanceReuse, undefined);
   host.assertShutdown();
+});
+
+test('idle stateless Instance reuse is bounded and cleared on shutdown', () => {
+  let instanceConstructions = 0;
+  const memory = new WebAssembly.Memory({initial: 1});
+  const trap = () => {};
+  const table = {length: 1, value: trap,
+    get() { return this.value; }, set(_, value) { this.value = value; }};
+  const host = createSlotHost({table, memory, slotFns: [0], allowModuleReuse: true,
+    allowInstanceReuse: true, maxIdleInstances: 2,
+    instantiateMemoryBlock(module) {
+      ++instanceConstructions;
+      return new WebAssembly.Instance(module);
+    }});
+  const bytes = withCustomByte(30);
+  new Uint8Array(memory.buffer, 128, bytes.length).set(bytes);
+  const installAndFree = () => {
+    assert.equal(host.imports.kw_host_jit_compile(128, bytes.length, 0, 0), 0);
+    host.imports.kw_host_jit_free(0);
+  };
+  installAndFree();
+  installAndFree();
+  assert.equal(instanceConstructions, 1, 'the second exact module reuses its idle Instance');
+  assert.equal(host.stats().instanceReuse.hits, 1);
+  assert.equal(host.stats().instanceReuse.entries, 1);
+  host.assertShutdown();
+  assert.equal(host.live.size, 0);
+  assert.equal(host.stats().instanceReuse.entries, 0);
+  assert.equal(host.stats().instanceReuse.clearedEntries, 1);
+  assert.equal(host.stats().boundedModuleReuse.entries, 0);
+});
+
+test('mutable private globals prevent idle Instance reuse', () => {
+  assert(WebAssembly.validate(stateful));
+  let instanceConstructions = 0;
+  const memory = new WebAssembly.Memory({initial: 1});
+  const trap = () => {};
+  const table = {length: 1, value: trap,
+    get() { return this.value; }, set(_, value) { this.value = value; }};
+  const host = createSlotHost({table, memory, slotFns: [0], allowModuleReuse: true,
+    allowInstanceReuse: true,
+    instantiateMemoryBlock(module) {
+      ++instanceConstructions;
+      return new WebAssembly.Instance(module);
+    }});
+  new Uint8Array(memory.buffer, 128, stateful.length).set(stateful);
+  for (let i = 0; i < 2; ++i) {
+    assert.equal(host.imports.kw_host_jit_compile(128, stateful.length, 0, 0), 0);
+    host.imports.kw_host_jit_free(0);
+  }
+  assert.equal(instanceConstructions, 2);
+  assert.equal(host.stats().instanceReuse.mutablePrivateGlobals, 1);
+  assert.equal(host.stats().instanceReuse.entries, 0);
+  host.assertShutdown();
+  assert.equal(host.stats().instanceReuse.entries, 0);
+});
+
+test('shared-memory-only Wafex block passes bytecode state inspection', () => {
+  assert(WebAssembly.validate(sharedMemoryBlock));
+  const module = new WebAssembly.Module(sharedMemoryBlock);
+  const memory = new WebAssembly.Memory({address:'i64', shared:true, initial:1n, maximum:2n});
+  const state = inspectInstanceReuse(sharedMemoryBlock, module,
+    typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer);
+  assert.equal(state.safe, true);
+  assert.equal(state.importedMemories, 1);
+  assert.equal(state.importedSharedMemories, 1);
+  assert.equal(state.mutableGlobals, 0);
+});
+
+test('idle Instance LRU evicts strictly at its entry cap', () => {
+  let instanceConstructions = 0;
+  const memory = new WebAssembly.Memory({initial: 1});
+  const trap = () => {};
+  const table = {length: 1, value: trap,
+    get() { return this.value; }, set(_, value) { this.value = value; }};
+  const host = createSlotHost({table, memory, slotFns: [0], allowModuleReuse: true,
+    allowInstanceReuse: true, maxIdleInstances: 2,
+    instantiateMemoryBlock(module) {
+      ++instanceConstructions;
+      return new WebAssembly.Instance(module);
+    }});
+  for (const value of [40, 41, 42]) {
+    const bytes = withCustomByte(value);
+    new Uint8Array(memory.buffer, 128, bytes.length).set(bytes);
+    assert.equal(host.imports.kw_host_jit_compile(128, bytes.length, 0, 0), 0);
+    host.imports.kw_host_jit_free(0);
+  }
+  const stats = host.stats().instanceReuse;
+  assert.equal(instanceConstructions, 3);
+  assert.equal(stats.entries, 2);
+  assert.equal(stats.evictions, 1);
+  assert.ok(stats.peakEntries <= stats.maxEntries);
+  host.assertShutdown();
+  assert.equal(host.stats().instanceReuse.entries, 0);
+  assert.equal(host.stats().instanceReuse.clearedEntries, 2);
 });
