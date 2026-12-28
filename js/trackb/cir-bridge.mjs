@@ -289,7 +289,7 @@ export function createColdBridge({compiler, memory, kernelExports,
           throw Error('invalid trial exporter identifier');
         }
         addCount(metrics.declineKinds, rejectReason + (rejectOpName ? '/' + rejectOpName : ''));
-        declineMemo?.remember(pc, bytes, limit, pages);
+        declineMemo?.remember(pc, bytes, limit, pages, rejectReason, rejectOpName);
         return fallback('declined');
       }
       if (compiled.needPage !== undefined) {
