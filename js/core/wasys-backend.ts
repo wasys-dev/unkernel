@@ -29,7 +29,7 @@ export interface WafexRuntime {
 	kernel: WebAssembly.Module;
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
-	memoPolicy?: "large" | "reuse";
+	memoPolicy?: "large" | "reuse" | "reuse-pc75" | "reuse-pc50";
 }
 
 export interface WasysBackendOptions {

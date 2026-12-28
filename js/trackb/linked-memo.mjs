@@ -59,6 +59,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   shortBlocks = false,
+  admission = 'all',
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -69,6 +70,20 @@ export function createLinkedMemo(imports, getMemory, {
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
+  if (!['all', 'pc75', 'pc50'].includes(admission)) throw new TypeError('Invalid memo admission');
+  // Experimental stable sampling of PCs, shared by all entry kinds. It changes
+  // admission only: every admitted hit still passes the full checks below.
+  // Guest PCs are below 2^47, so Number preserves every bit.
+  function admits(pc) {
+    if (admission === 'all') return true;
+    const n = Number(pc);
+    let h = ((n >>> 0) ^ Math.floor(n / 0x100000000)) >>> 0;
+    h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
+    h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
+    h = (h ^ (h >>> 16)) >>> 0;
+    return admission === 'pc75' ? (h & 3) !== 0 : (h & 1) !== 0;
+  }
+
   // A normal trace may terminate after its first instruction. A caller
   // requesting single-step execution still bypasses both lookups.
   const minDecoded = shortBlocks ? 1 : 2;
@@ -113,6 +128,7 @@ export function createLinkedMemo(imports, getMemory, {
   let moduleOutputs = 0;
   let branchRequests = 0;
   let capacityEvictions = 0;
+  let admissionRejects = 0;
   let pendingConsumedBytes = 0;
   let pendingBranchPage = 0n;
 
@@ -336,6 +352,10 @@ export function createLinkedMemo(imports, getMemory, {
     const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
       (requestedPage !== null ? 8 : 0);
     if (payload > maxPayloadBytes) return;
+    if (!admits(context.pc)) {
+      ++admissionRejects;
+      return;
+    }
 
     removeEntry(key);
     while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
@@ -534,6 +554,8 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
+    get admission() { return admission; },
+    get admissionRejects() { return admissionRejects; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },

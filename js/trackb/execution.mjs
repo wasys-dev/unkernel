@@ -26,11 +26,12 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   });
   const imports = createImports(observed, memory);
   const hybrid = mode === 'hybrid';
-  if (memoPolicy !== undefined && (mode !== 'memo' || !['large','reuse'].includes(memoPolicy)))
+  if (memoPolicy !== undefined && (mode !== 'memo' || !['large','reuse','reuse-pc75','reuse-pc50'].includes(memoPolicy)))
     throw new TypeError('Invalid memo policy for this execution mode');
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
-    twoPage:true, shortBlocks:true, branchHints:hybrid || memoPolicy === 'reuse',
+    twoPage:true, shortBlocks:true, branchHints:hybrid || memoPolicy?.startsWith('reuse'),
     expanded:hybrid || memoPolicy !== undefined,
+    admission:memoPolicy === 'reuse-pc75' ? 'pc75' : memoPolicy === 'reuse-pc50' ? 'pc50' : 'all',
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
