@@ -319,5 +319,11 @@ export function createCirMemo({expanded = false} = {}) {
     };
   }
 
-  return {lookup, lookupCopyInto, remember, snapshot};
+  function clear() {
+    pending = null;
+    entries.clear();
+    metrics.storageBytes = 0;
+    metrics.entries = 0;
+  }
+  return {lookup, lookupCopyInto, remember, snapshot, clear};
 }

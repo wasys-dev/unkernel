@@ -288,6 +288,11 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			errors.push("Track B shutdown/slot check threw: " + String(e));
 		}
 		try {
+			execution?.release();
+		} catch (e) {
+			errors.push("Execution cache release failed: " + String(e));
+		}
+		try {
 			compiler.close();
 			compilerClosedClean = true;
 		} catch (e) {

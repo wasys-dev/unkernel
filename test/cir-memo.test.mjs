@@ -29,6 +29,14 @@ const limit = 24;
 const pages = 64;
 const bytes = sourceBytes(0x21);
 const memo = createCirMemo();
+const closed = createCirMemo();
+assert(remember(closed, pc, bytes, limit, pages));
+assert(closed.snapshot().storageBytes > 0);
+closed.clear();
+closed.clear();
+assert.equal(closed.snapshot().storageBytes, 0);
+assert.equal(closed.snapshot().entries, 0);
+assert.equal(closed.lookup(pc, bytes, limit, pages), null);
 assert.equal(memo.lookup(pc, bytes, limit, pages), null, 'first request misses');
 assert(remember(memo, pc, bytes, limit, pages));
 

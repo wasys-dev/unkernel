@@ -54,9 +54,16 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
         return bridge.compileSnapshot(...args);
       }} : {}),
     },
+    release() {
+      memo?.clear();
+      linked?.snapshot.clear();
+    },
     snapshot() {
+      // Diagnostic records can outlive the VM. Keep mutable cache methods
+      // and the closures they capture out of those records.
+      const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
       return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
-        linked:linked ? {...linked.snapshot} : null,
+        linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};
     },
