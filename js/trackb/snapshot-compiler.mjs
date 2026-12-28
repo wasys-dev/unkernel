@@ -373,8 +373,18 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   // Opt-in CI instrumentation only. No additional Stats calls when disabled.
   const wasmTimingEnabled = typeof process !== 'undefined' &&
     process.env?.WAFEX_CI_WASM_COMPILE_TIMING === '1';
+  const emptyTiming = () => ({calls:0, timedCalls:0, elapsedMs:0});
   const wasmTiming = wasmTimingEnabled ? Object.fromEntries(
-    WASM_TIMING_BUCKETS.map(name => [name, {calls:0, timedCalls:0, elapsedMs:0}])) : null;
+    WASM_TIMING_BUCKETS.map(name => [name, emptyTiming()])) : null;
+  if (wasmTiming) {
+    // Independent partitions of jit, not additional top-level time buckets.
+    wasmTiming.jit.byFrontendReuse = {
+      consumed:emptyTiming(), notConsumed:emptyTiming(), unknown:emptyTiming(),
+    };
+    wasmTiming.jit.byLinkConfig = {
+      linked:emptyTiming(), unlinked:emptyTiming(), other:emptyTiming(),
+    };
+  }
   function readWasmPreRAEvidence() {
     try {
       // Slots 0 and 1 are the existing export-hit and export-decline counters.
@@ -383,8 +393,35 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         hits >= 0n && declines >= 0n ? {hits, declines} : null;
     } catch { return null; }
   }
-  function timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected) {
-    const before = coldTrial ? readWasmPreRAEvidence() : null;
+  function readWasmReuseEvidence() {
+    try {
+      // Existing PreRA stats: RA runs, frontend decodes, successful restores.
+      // A restore alone is insufficient: its later binding can still fail.
+      const ra = e.WafexPreRAColdStats(2), decodes = e.WafexPreRAColdStats(3),
+        hits = e.WafexPreRAColdStats(5);
+      return [ra, decodes, hits].every(v => typeof v === 'bigint' && v >= 0n)
+        ? {ra, decodes, hits} : null;
+    } catch { return null; }
+  }
+  function classifyWasmReuse(status, before, after) {
+    if (status !== 0 || !before || !after) return 'unknown';
+    const ra = after.ra - before.ra, decodes = after.decodes - before.decodes,
+      hits = after.hits - before.hits;
+    // Consuming the restored IR skips both frontend decoding and RA.
+    if (hits === 1n && decodes === 0n && ra === 0n) return 'consumed';
+    if (hits === 0n && decodes > 0n && ra > 0n) return 'notConsumed';
+    return 'unknown';
+  }
+  function addTiming(bucket, started, ended) {
+    bucket.calls++;
+    if (started !== null && ended !== null && ended >= started) {
+      bucket.timedCalls++;
+      bucket.elapsedMs += ended - started;
+    }
+  }
+  function timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected,
+                            multiblock, tailChaining) {
+    const before = coldTrial ? readWasmPreRAEvidence() : readWasmReuseEvidence();
     let status;
     const started = wasmTimingNow();
     try {
@@ -396,13 +433,18 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       // Stop timing before the diagnostic Wasm calls. Do not query a
       // potentially trapped instance after an exception.
       const ended = wasmTimingNow();
-      const after = coldTrial && status !== undefined ? readWasmPreRAEvidence() : null;
+      const after = status === undefined ? null :
+        coldTrial ? readWasmPreRAEvidence() : readWasmReuseEvidence();
       const name = classifyWasmTiming(coldTrial, coldProbe, status, before, after);
       const bucket = wasmTiming[name];
-      bucket.calls++;
-      if (started !== null && ended !== null && ended >= started) {
-        bucket.timedCalls++;
-        bucket.elapsedMs += ended - started;
+      addTiming(bucket, started, ended);
+      if (name === 'jit') {
+        const reuse = classifyWasmReuse(status, before, after);
+        // This describes requested options, not evidence that a link was emitted.
+        const link = multiblock && tailChaining ? 'linked' :
+          !multiblock && !tailChaining ? 'unlinked' : 'other';
+        addTiming(bucket.byFrontendReuse[reuse], started, ended);
+        addTiming(bucket.byLinkConfig[link], started, ended);
       }
     }
   }
@@ -488,7 +530,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       busy=true;
       let inWasm = true;
       try {
-        const status=wasmTiming ? timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected)
+        const status=wasmTiming ? timedWasmCompile(coldTrial, coldProbe, coldReadOnly,
+          markerBatchExpected, callMultiblock, tailChaining)
           : coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
           ? e.WafexCompileSnapshot(0x4d430001)
           : e.WafexCompileSnapshot();
@@ -600,7 +643,12 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     },
     ...(wasmTiming ? {
       getWasmCompileTiming() {
-        return Object.fromEntries(WASM_TIMING_BUCKETS.map(name => [name, {...wasmTiming[name]}]));
+        const snapshot = Object.fromEntries(WASM_TIMING_BUCKETS.map(name => [name, {...wasmTiming[name]}]));
+        for (const partition of ['byFrontendReuse', 'byLinkConfig']) {
+          snapshot.jit[partition] = Object.fromEntries(Object.entries(wasmTiming.jit[partition])
+            .map(([name, bucket]) => [name, {...bucket}]));
+        }
+        return snapshot;
       },
     } : {}),
     ...(pairingEnabled ? {
