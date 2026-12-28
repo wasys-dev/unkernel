@@ -30,7 +30,7 @@ explains the design.
 
 ## Wasys x86-64 SDK
 
-Install `@wasys-dev/unkernel@0.3.0-alpha.1` for the standalone SDK or `@wasys-dev/wasys@0.1.0` for the [Wasys entry point](https://github.com/wasys-dev/wasys/tree/v0.1.0/release/wasys). Both use the same runtime. The MIT SDK packages download the Linux kernel and disk image separately.
+Install `@wasys-dev/unkernel@0.3.0-alpha.1` for the standalone SDK. The [Wasys entry point](https://github.com/wasys-dev/wasys#start-in-nodejs) re-exports the same functions. Both use the same runtime. The MIT SDK packages download the Linux kernel and disk image separately.
 
 - `@wasys-dev/wasys` depends on `@wasys-dev/unkernel`, which depends on `@wasys-dev/core`.
 - Node.js imports share the same functions.
