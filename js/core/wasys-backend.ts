@@ -30,7 +30,9 @@ export interface WafexRuntime {
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
 	/** Opt-in diagnostic or validated replay for one VM and compiler profile. */
-	linkedPC?: "shadow" | "replay";
+	linkedPC?: "shadow" | "replay" | "replay-fast";
+	/** Collect phase timings for a separate diagnostic run. */
+	linkedPCTiming?: boolean;
 }
 
 export interface WasysBackendOptions {
@@ -227,7 +229,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 
 	const execution = pair ? policy.createExecution(pair.mode, compiler,
 		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports,
-		{linkedPC: pair.linkedPC}) : null;
+		{linkedPC: pair.linkedPC, linkedPCTiming: pair.linkedPCTiming}) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {

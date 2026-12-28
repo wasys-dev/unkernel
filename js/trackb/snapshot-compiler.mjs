@@ -16,6 +16,7 @@ function randomFillSync(target) {
   }
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
+import {compileOwnedSnapshot} from './owned-snapshot.mjs';
 
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
@@ -452,7 +453,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   return api;
 }
 
-export function createSnapshotImports(compiler, getMemory, {traceBranches=true}={}) {
+export function createSnapshotImports(compiler, getMemory, {traceBranches=true, reuseOwnedInput=false}={}) {
+  if (typeof reuseOwnedInput !== 'boolean') throw new TypeError('invalid owned input option');
   // The memory32 artifact retains i64 pointer parameters in its host ABI.
   const offset = value => typeof value === 'bigint' ? Number(value) : value >>> 0;
   const branchFlag = 0x01000000;
@@ -462,22 +464,30 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
   };
   let requested = 0n, lastConsumed = 0, lastReplayed = false;
   const replay = compiler.linkedPCReplay;
+  const timing = compiler.linkedPCTiming;
   function resetResult() {
     requested = 0n;
     lastConsumed = 0;
     lastReplayed = false;
   }
   function publish(mem, output, countPtr, block, decoded) {
+    const started = timing ? performance.now() : 0;
     // Validate both destinations before writing either one. The source and
     // cached result are private copies, never live guest views.
     const target = new Uint8Array(mem.buffer, offset(output), block.byteLength);
     const count = new DataView(mem.buffer, offset(countPtr), 4);
     target.set(block);
     count.setUint32(0, decoded, true);
+    if (timing) { ++timing.publishCalls; timing.publishMs += performance.now() - started; }
     return block.byteLength;
   }
-  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage, staged=false) {
-    const bytes = new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
+  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage, staged=false, owned=null) {
+    const copyStarted = timing && !owned ? performance.now() : 0;
+    const bytes = owned ?? new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
+    if (timing) {
+      if (owned) ++timing.inputReuses;
+      else { ++timing.inputCopies; timing.inputCopyMs += performance.now() - copyStarted; }
+    }
     const shadow = compiler.linkedPCPolicy;
     const count = Math.min(64, offset(limit));
     const pages = mem.buffer.byteLength / 65536;
@@ -489,7 +499,9 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
         bytes.length <= 4096 - Number(pc & 4095n)
       ? {pc, input:bytes, limit:count, pages} : null;
     if (key && replay) {
+      const lookupStarted = timing ? performance.now() : 0;
       const hit = replay.lookup(key, offset(capacity));
+      if (timing) { ++timing.lookupCalls; timing.lookupMs += performance.now() - lookupStarted; }
       if (hit) {
         const length = publish(mem, output, countPtr, hit.wasm, hit.decoded);
         lastConsumed = hit.consumed;
@@ -497,7 +509,13 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
         return length;
       }
     }
+    const compileStarted = timing ? performance.now() : 0;
     const result = compiler.compile(pc, bytes, count, pages, {...options, branchPage, linkedPC:!!key});
+    if (timing) {
+      const elapsed = performance.now() - compileStarted;
+      if (key) { ++timing.compileEligibleCalls; timing.compileEligibleMs += elapsed; }
+      else { ++timing.compileOtherCalls; timing.compileOtherMs += elapsed; }
+    }
     if (result.needPage !== undefined) return -1;
     if (result.needBranchPage !== undefined) {
       requested = result.needBranchPage;
@@ -518,11 +536,15 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       consumed = compiler.getLastDecodedBytes();
     }
     const size = publish(mem, output, countPtr, result.block, result.telemetry.decoded);
-    if (replay && provenValue) replay.remember(key, provenValue);
+    if (replay && provenValue) {
+      const rememberStarted = timing ? performance.now() : 0;
+      replay.remember(key, provenValue);
+      if (timing) { ++timing.rememberCalls; timing.rememberMs += performance.now() - rememberStarted; }
+    }
     lastConsumed = consumed;
     return size;
   }
-  return {
+  const imports = {
     take_consumed_bytes: replay ? () => lastConsumed : () => compiler.getLastDecodedBytes(),
     ...(replay ? {snapshot_was_replayed: () => lastReplayed} : {}),
     get_requested_branch_page() {
@@ -555,4 +577,20 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       }
     },
   };
+  if (reuseOwnedInput) Object.defineProperty(imports, compileOwnedSnapshot, {
+    value(args, owned, memory, buffer) {
+      // Only the memo supplies this private copy, before compilation can
+      // overwrite the source. If the memory changed, use the ordinary path.
+      const mem = getMemory();
+      if (!mem || mem !== memory || mem.buffer !== buffer || !(owned instanceof Uint8Array) ||
+          owned.byteOffset !== 0 || owned.byteLength !== owned.buffer.byteLength ||
+          (typeof SharedArrayBuffer !== 'undefined' && owned.buffer instanceof SharedArrayBuffer) ||
+          owned.byteLength !== offset(args[2])) return imports.compile_snapshot(...args);
+      resetResult();
+      const [pc, ptr, length, countPtr, output, capacity, limit] = args;
+      return compile(mem, pc, ptr, length, countPtr, output, capacity, limit,
+        traceBranches && limit > 1, false, owned);
+    },
+  });
+  return imports;
 }

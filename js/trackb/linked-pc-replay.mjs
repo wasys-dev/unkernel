@@ -47,11 +47,11 @@ function counters() {
 // only for independently proved relocatable single-page outputs. No authority,
 // guest view, instance or execution state is cached. A hit is a private copy,
 // and does not authorize installation or execution at the destination.
-export function createLinkedPCReplay({maxBytes = MAX_BYTES, maxEntries = MAX_ENTRIES} = {}) {
+export function createLinkedPCReplay({maxBytes = MAX_BYTES, maxEntries = MAX_ENTRIES, fastReject = false} = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BYTES ||
       !Number.isSafeInteger(maxEntries) || maxEntries < 0 || maxEntries > MAX_ENTRIES)
     throw new RangeError('invalid linked PC replay budget');
-  const limits = {maxBytes, maxEntries};
+  const limits = {maxBytes, maxEntries, fastReject};
   let index = createLinkedPCIndex(limits), stats = counters();
   // Avoid copying a previously retained pair on every alternating hit.
   // This hint only skips an optional insertion; it never selects an output.
@@ -113,7 +113,8 @@ export function createLinkedPCReplay({maxBytes = MAX_BYTES, maxEntries = MAX_ENT
   function snapshot() {
     const s = index.snapshot();
     return {...stats, entries:s.entries, bytes:s.bytes, maxBytes:s.maxBytes,
-      maxEntries:s.maxEntries, evictions:s.evictions, bucketDrops:s.bucketDrops};
+      maxEntries:s.maxEntries, evictions:s.evictions, bucketDrops:s.bucketDrops,
+      offsetMisses:s.offsetMisses};
   }
   function clear() {
     index.clear();

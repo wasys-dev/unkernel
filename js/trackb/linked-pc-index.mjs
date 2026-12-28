@@ -61,12 +61,17 @@ function cloneValue(value) {
 // must prove the module is relocatable before remember(), and must perform its
 // normal authorization and installation after lookup(). Nothing here changes
 // code, grants permission or keeps instances, functions, or guest views.
-export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048} = {}) {
+export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048, fastReject = false} = {}) {
   maxBytes = budget(maxBytes, 'maxBytes');
   maxEntries = budget(maxEntries, 'maxEntries');
+  if (typeof fastReject !== 'boolean') throw new TypeError('fastReject must be a boolean');
+  // Reference counts, not a lossy bitset: eviction must never hide a live
+  // entry. An absent offset is sufficient to reject; hits still compare all
+  // bytes, PC, limit and pages in the ordinary index.
+  const offsets = fastReject ? new Array(PAGE).fill(0) : null;
   const buckets = new Map(), lru = new Map();
   const stats = {hits:0, misses:0, stores:0, replacements:0, rejections:0,
-    evictions:0, bucketDrops:0, comparisons:0, bytes:0, entries:0};
+    evictions:0, bucketDrops:0, comparisons:0, offsetMisses:0, bytes:0, entries:0};
 
   function remove(entry, evicted) {
     if (!lru.delete(entry)) return false;
@@ -74,6 +79,7 @@ export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048} = {}
     bucket.delete(entry);
     if (!bucket.size) buckets.delete(entry.hash);
     stats.bytes -= entry.size;
+    if (offsets) --offsets[entry.offset];
     --stats.entries;
     if (evicted) ++stats.evictions;
     return true;
@@ -86,6 +92,11 @@ export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048} = {}
     let parts;
     try { parts = keyParts(key); } catch { parts = null; }
     if (parts) {
+      if (offsets && !offsets[parts.offset]) {
+        ++stats.offsetMisses;
+        ++stats.misses;
+        return null;
+      }
       const bucket = buckets.get(hash(parts));
       if (bucket) for (const entry of bucket) {
         if (entry.pc === parts.pc) continue;
@@ -147,6 +158,7 @@ export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048} = {}
     const entry = {pc:parts.pc, offset:parts.offset, limit:parts.limit, pages:parts.pages,
       input:inputCopy, value:valueCopy, size, hash:h};
     bucket.add(entry);
+    if (offsets) ++offsets[entry.offset];
     lru.set(entry, true);
     ++stats.stores;
     ++stats.entries;
@@ -156,6 +168,7 @@ export function createLinkedPCIndex({maxBytes = 4194304, maxEntries = 2048} = {}
   function clear() {
     buckets.clear();
     lru.clear();
+    offsets?.fill(0);
     stats.entries = stats.bytes = 0;
   }
   return {remember, lookup, clear, snapshot:() => ({...stats, maxBytes, maxEntries})};

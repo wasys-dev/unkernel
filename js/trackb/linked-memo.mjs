@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import {sameBytes} from './same-bytes.mjs';
+import {compileOwnedSnapshot} from './owned-snapshot.mjs';
 
 const MAX_ENTRIES = 4096;
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -59,6 +60,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   shortBlocks = false,
+  timing = null,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -77,6 +79,7 @@ export function createLinkedMemo(imports, getMemory, {
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
   const compileSinglePage = imports.compile_snapshot;
+  const compileOwned = imports[compileOwnedSnapshot];
   const compileTwoPageOriginal = imports.compile_snapshot_2page;
   if (twoPage && typeof compileTwoPageOriginal !== 'function') {
     throw new TypeError('twoPage memoization requires compile_snapshot_2page');
@@ -395,14 +398,18 @@ export function createLinkedMemo(imports, getMemory, {
       if (typeof hit === 'number') return hit;
       missReason = hit;
       // Do this before the original import: its output region may alias input.
+      const copyStarted = timing ? performance.now() : 0;
       inputCopy = context.input.slice();
+      if (timing) { ++timing.memoInputCopies; timing.memoInputCopyMs += performance.now() - copyStarted; }
       ++misses;
     } else {
       ++bypasses;
     }
     const branchInputCopy = branchContext ? (inputCopy ?? branchContext.input.slice()) : null;
 
-    const status = Reflect.apply(compileSinglePage, imports, args);
+    const status = context && inputCopy && typeof compileOwned === 'function'
+      ? compileOwned(args, inputCopy, context.memory, context.buffer)
+      : Reflect.apply(compileSinglePage, imports, args);
     captureAfterCall(status);
     if (context && returnedLength(status) !== 5) recordJitMiss(missReason);
     const branchInputStillCurrent = returnedLength(status) === 5 && branchContext && branchInputCopy &&
