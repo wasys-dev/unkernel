@@ -23,10 +23,6 @@ function addCount(record, reason) {
   record[reason] = (record[reason] ?? 0) + 1;
 }
 
-function inputBytes(memory, ptr, length) {
-  const len = u32(length);
-  return new Uint8Array(memory.buffer, u32(ptr), len).slice();
-}
 
 function setDecoded(memory, countPtr, count) {
   if (u32(countPtr) !== 0) new DataView(memory.buffer).setUint32(u32(countPtr), u32(count), true);
@@ -184,7 +180,13 @@ export function createColdBridge({compiler, memory, kernelExports,
       }
 
       const pc = asU64(pcArg);
-      const bytes = inputBytes(linearMemory, ptr, length);
+      // Construct the bounded view immediately so invalid ptr/length pairs
+      // still fail here. Direct linked fallbacks consume the original ptr and
+      // length, so they do not need an owned byte snapshot.
+      const inputView = new Uint8Array(linearMemory.buffer, u32(ptr), u32(length));
+      const sharedInput = typeof SharedArrayBuffer !== 'undefined' &&
+        inputView.buffer instanceof SharedArrayBuffer;
+      const inputSnapshot = linkedFallback && !sharedInput ? null : inputView.slice();
       const remaining = 4096 - Number(pc & 4095n);
       const requestedLimit = u32(maxInstructions);
       const limit = Math.min(32, requestedLimit);
@@ -199,7 +201,7 @@ export function createColdBridge({compiler, memory, kernelExports,
         }
         return linkedFallback
           ? linkedFallback(pcArg, ptr, length, countPtr, output, capacity, maxInstructions)
-          : compileJit(compile, linearMemory, pc, bytes, limit, pages,
+          : compileJit(compile, linearMemory, pc, inputSnapshot ?? inputView.slice(), limit, pages,
               countPtr, output, capacity, provisional);
       };
 
@@ -209,8 +211,8 @@ export function createColdBridge({compiler, memory, kernelExports,
       let canAttempt = trialEnabled;
       let rejectReason;
       if (canAttempt && (pc < 0n || pc >= (1n << 47n))) rejectReason = 'pc_range';
-      else if (canAttempt && bytes.byteLength === 0) rejectReason = 'empty_input';
-      else if (canAttempt && bytes.byteLength > remaining) rejectReason = 'page_crossing';
+      else if (canAttempt && inputView.byteLength === 0) rejectReason = 'empty_input';
+      else if (canAttempt && inputView.byteLength > remaining) rejectReason = 'page_crossing';
       else if (canAttempt && (requestedLimit <= 1 || limit <= 1)) rejectReason = 'single_instruction';
       if (rejectReason) canAttempt = false;
       const exps = kernelExports();
@@ -234,6 +236,10 @@ export function createColdBridge({compiler, memory, kernelExports,
         return fallback(rejectReason);
       }
 
+      // The ABI10 can_attempt gate reads CPU-private sidecar state only. Take
+      // the owned snapshot immediately after that read-only gate and before
+      // memo/compiler work; rejected requests never consume local bytes.
+      const bytes = inputSnapshot ?? inputView.slice();
       metrics.attempts++;
       let cached;
       if (typeof memo?.lookupCopyInto === 'function') {
