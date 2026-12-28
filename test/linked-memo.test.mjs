@@ -548,6 +548,31 @@ assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
 snapshot.clear();
 assert.equal(snapshot.entries, 0);
 assert.equal(snapshot.bytes, 0);
+// Equal-sized shared memories can have entirely different backing stores.
+{
+  const make = () => new WebAssembly.Memory({initial:2, maximum:4, shared:true});
+  let active = make();
+  const old = active;
+  const target = mockImports({get buffer() { return active.buffer; }});
+  const memo = createLinkedMemo(target.imports, () => active, {twoPage:true, branchHints:true});
+  const run = (options = {}) => compile(memo.imports, options, active);
+  assert.equal(run(), MODULE.length);
+  assert.equal(run(), MODULE.length);
+  new Uint8Array(old.buffer).fill(0);
+  active = make();
+  assert.equal(run(), MODULE.length);
+  assert.equal(target.compiles, 1);
+  assert.deepEqual(new Uint8Array(active.buffer, OUTPUT, MODULE.length), MODULE);
+  assert.equal(new DataView(active.buffer).getUint32(COUNT, true), 2);
+  assert.equal(new Uint8Array(old.buffer).some(Boolean), false);
+  assert.equal(run({bytes:Uint8Array.of(1, 2, 3, 9)}), MODULE.length);
+  assert.equal(target.compiles, 2, 'reused view observes new input at the same address');
+  assert.equal(run({bytes:Uint8Array.of(0xe2, 2, 3, 9)}), 5);
+  assert.equal(memo.imports.compile_snapshot(0x1234n, INPUT, 4, -1, -1, -1, 8), 5);
+  assert.equal(memo.imports.get_requested_branch_page(), 0x9000n);
+  assert.equal(target.compiles, 3, 'page hints require no valid output arguments');
+}
+
 console.log('linked memo mock: PASS');
 
 // A one-instruction trace is reusable, an explicitly requested step is not by default.
