@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict';
 import {createLinkedMemo} from '../js/trackb/linked-memo.mjs';
+import './linked-memo-segmented.test.mjs';
 
 const memory = new WebAssembly.Memory({initial: 2, maximum: 4});
 const INPUT = 0x100;
