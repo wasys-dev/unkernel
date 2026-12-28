@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+import {sameBytes} from './same-bytes.mjs';
+
 const CIR3_MIN_BYTES = 40;
 const CIR3_MAGIC = [0x43, 0x49, 0x52, 0x33];
 const TIMING_SAMPLE_LIMIT = 4096;
@@ -74,7 +76,8 @@ function compileJit(compile, memory, pc, bytes, limit, pages,
 }
 
 export function createColdBridge({compiler, memory, kernelExports,
-    trialEnabled = false, linkedFallback, probe = false, readOnly = false, memo, declineMemo, timingEnabled =
+    trialEnabled = false, linkedFallback, probe = false, readOnly = false, memo, declineMemo,
+    relocationMemo, shadowRelocation = false, timingEnabled =
       (typeof process !== 'undefined' && process.env?.CIR_BRIDGE_TIMING === '1')}) {
   if (!compiler || typeof compiler.compile !== 'function' ||
       typeof memory !== 'function' || typeof kernelExports !== 'function') {
@@ -95,6 +98,9 @@ export function createColdBridge({compiler, memory, kernelExports,
     emittedBytes: 0,
     emittedBytesByKind: {jit:0, cir:0},
     stagedBytes: 0,
+    relocationHits: 0,
+    relocationShadowChecks: 0,
+    relocationShadowFailures: 0,
     compileTimeMs: 0,
     compileTimeMinMs: null,
     compileTimeMaxMs: null,
@@ -141,6 +147,20 @@ export function createColdBridge({compiler, memory, kernelExports,
     }
   }
 
+  function compileCold(pc, bytes, limit, pages) {
+    return compile('cold', pc, bytes, limit, pages, {
+      tailChaining:false,
+      multiblock:false,
+      hoistFastMem:false,
+      inlineTlb:false,
+      mem32Table32:true,
+      collectMarkers:true,
+      coldTrial:true,
+      coldProbe:probe,
+      coldReadOnly:readOnly,
+    });
+  }
+
   function snapshot() {
     return {
       variant: metrics.variant,
@@ -156,6 +176,9 @@ export function createColdBridge({compiler, memory, kernelExports,
       emittedBytes: metrics.emittedBytes,
       emittedBytesByKind: {...metrics.emittedBytesByKind},
       stagedBytes: metrics.stagedBytes,
+      relocationHits: metrics.relocationHits,
+      relocationShadowChecks: metrics.relocationShadowChecks,
+      relocationShadowFailures: metrics.relocationShadowFailures,
       compileTiming: {
         enabled: metrics.timingEnabled,
         calls: metrics.timingEnabled ? metrics.compileCalls : 0,
@@ -266,21 +289,33 @@ export function createColdBridge({compiler, memory, kernelExports,
       } else {
         cached = memo?.lookup(pc, bytes, limit, pages);
       }
+      const relocationProfile = readOnly ? 1 : 0;
+      let relocated = null;
+      if (!cached && relocationMemo) {
+        const candidate = relocationMemo.lookup(pc, bytes, limit, pages, relocationProfile);
+        if (candidate) {
+          const invalidReason = validateCirCandidate(candidate, pc, bytes.byteLength, remaining,
+            limit, u32(capacity), typeof exps?.kwfex_abi10_cir_stage_draft === 'function');
+          if (invalidReason) addCount(metrics.failureReasons, 'relocation_' + invalidReason);
+          else relocated = candidate;
+        }
+      }
       // A remembered decline is only a JIT policy hint. The linked compiler
       // still receives the live page and performs its normal validation.
-      if (!cached && probe && linkedFallback && declineMemo?.lookup(pc, bytes, limit, pages))
+      if (!cached && !relocated && probe && linkedFallback && declineMemo?.lookup(pc, bytes, limit, pages))
         return fallback('remembered_decline');
-      const compiled = cached ? {coldIR:cached.directCopied ? null : cached.cir} : compile('cold', pc, bytes, limit, pages, {
-        tailChaining:false,
-        multiblock:false,
-        hoistFastMem:false,
-        inlineTlb:false,
-        mem32Table32:true,
-        collectMarkers:true,
-        coldTrial:true,
-        coldProbe:probe,
-        coldReadOnly:readOnly,
-      });
+      if (relocated && shadowRelocation) metrics.relocationShadowChecks++;
+      const compiled = cached ? {coldIR:cached.directCopied ? null : cached.cir}
+        : relocated && !shadowRelocation ? {coldIR:relocated.cir} : compileCold(pc, bytes, limit, pages);
+      if (relocated && shadowRelocation) {
+        const actualConsumed = Number(compiler.getLastDecodedBytes?.() ?? 0);
+        const actualDecoded = Number(compiled?.telemetry?.decoded ?? 0);
+        if (!(compiled?.coldIR instanceof Uint8Array) || !sameBytes(compiled.coldIR, relocated.cir) ||
+            actualConsumed !== relocated.consumedBytes || actualDecoded !== relocated.decoded) {
+          metrics.relocationShadowFailures++;
+          throw Error('CIR relocation shadow mismatch');
+        }
+      }
       if (compiled.coldDeclined) {
         if (!probe || !linkedFallback) throw Error('unexpected cold probe decline');
         const {rejectReason, rejectOpName} = compiled;
@@ -301,9 +336,10 @@ export function createColdBridge({compiler, memory, kernelExports,
         return fallback('no_cold_ir', compiled);
       }
 
-      const consumedBytes = cached?.consumedBytes ?? Number(compiler.getLastDecodedBytes?.() ?? 0);
-      const cir = cached?.directCopied ? null : compiled.coldIR;
-      const decoded = cached?.decoded ?? Number(compiled.telemetry?.decoded ?? 0);
+      const consumedBytes = cached?.consumedBytes ?? relocated?.consumedBytes ??
+        Number(compiler.getLastDecodedBytes?.() ?? 0);
+      const cir = cached?.directCopied ? null : (relocated?.cir ?? compiled.coldIR);
+      const decoded = cached?.decoded ?? relocated?.decoded ?? Number(compiled.telemetry?.decoded ?? 0);
       const cirLength = cached?.directCopied ? cached.byteLength : cir.byteLength;
       const invalidReason = cached?.directCopied ? null : validateCirCandidate({
         cir,
@@ -331,6 +367,14 @@ export function createColdBridge({compiler, memory, kernelExports,
       }
       if (staged === 1) {
         if (memo && !cached) memo.remember(pc, bytes, limit, pages, {cir, consumedBytes, decoded});
+        if (relocationMemo && !cached && !relocated) {
+          const relocationMask = compiled.telemetry?.relocationMask ?? 0;
+          if (relocationMask !== 0) {
+            relocationMemo.remember(pc, bytes, limit, pages, relocationProfile,
+              {cir, consumedBytes, decoded, relocationMask});
+          }
+        }
+        if (relocated) metrics.relocationHits++;
         metrics.hits++;
         metrics.stagedBytes += cirLength;
         return -5;

@@ -248,6 +248,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
   const api = {
+    supportsCirRelocation:typeof e.WafexGetCirRelocationMaskV1 === 'function',
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
       multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
@@ -334,6 +335,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
             markerCountTotal===result.telemetry.decoded && markerCountTotal>0 &&
             markerCountTotal<=count && result.block.length >= 4 && new DataView(result.block.buffer, result.block.byteOffset).getUint32(0) === 0x43495233);
           return {coldIR:result.block,telemetry:{...result.telemetry,markers,
+            relocationMask:e.WafexGetCirRelocationMaskV1?.() ?? 0,
             compilerLinearBytes:memory.buffer.byteLength,request:++requests}};
         }
         assert.equal(status,0);

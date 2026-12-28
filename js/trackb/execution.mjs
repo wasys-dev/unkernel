@@ -3,6 +3,7 @@
 // publication under the current mapping, and promotion of hot blocks.
 import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
+import {createRelocationMemo} from './cir-relocation.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -19,20 +20,26 @@ export function checkRuntime(kernel, compiler, mode) {
   }
 }
 
-export function createExecution(mode, compiler, createImports, memory, kernelExports) {
+export function createExecution(mode, compiler, createImports, memory, kernelExports,
+                                {shadowRelocation = false} = {}) {
+  if (typeof shadowRelocation !== 'boolean') throw new TypeError('shadowRelocation must be a boolean');
+  const hybrid = mode === 'hybrid';
+  const relocationEnabled = hybrid && compiler.supportsCirRelocation === true;
+  if (shadowRelocation && !relocationEnabled)
+    throw Error('CIR relocation shadow requires a supporting hybrid compiler');
   let calls = 0;
   const observed = Object.create(compiler, {
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
   const imports = createImports(observed, memory);
-  const hybrid = mode === 'hybrid';
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
     twoPage:true, branchHints:hybrid, expanded:hybrid,
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
+  const relocationMemo = relocationEnabled ? createRelocationMemo() : null;
   const bridge = hybrid && createColdBridge({
-    compiler, memory, kernelExports, memo, trialEnabled:true, probe:true,
+    compiler, memory, kernelExports, memo, relocationMemo, shadowRelocation, trialEnabled:true, probe:true,
     timingEnabled:false, linkedFallback:backend.compile_snapshot,
   });
   let configured = false;
@@ -56,6 +63,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     },
     release() {
       memo?.clear();
+      relocationMemo?.clear();
       linked?.snapshot.clear();
     },
     snapshot() {
@@ -65,7 +73,8 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
-        coldMemo:memo?.snapshot() ?? null};
+        coldMemo:memo?.snapshot() ?? null,
+        relocationMemo:relocationMemo?.snapshot() ?? null};
     },
   };
 }
