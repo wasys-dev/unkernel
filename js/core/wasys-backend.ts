@@ -30,7 +30,7 @@ export interface WafexRuntime {
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
 	/** Opt-in diagnostic or validated replay for one VM and compiler profile. */
-	linkedPC?: "shadow" | "replay" | "replay-fast" | "replay-fast-hints" | "replay-indexed-hints";
+	linkedPC?: "shadow" | "replay" | "replay-fast" | "replay-fast-hints" | "replay-indexed-hints" | "replay-offset-observe";
 	/** Collect phase timings for a separate diagnostic run. */
 	linkedPCTiming?: boolean;
 }

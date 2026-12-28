@@ -5,6 +5,7 @@ import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
 import {createLinkedPCShadow} from './linked-pc-shadow.mjs';
 import {createLinkedPCReplay} from './linked-pc-replay.mjs';
+import {createLinkedPCOffsetObserver} from './linked-pc-offset-observer.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -23,16 +24,18 @@ export function checkRuntime(kernel, compiler, mode) {
 
 export function createExecution(mode, compiler, createImports, memory, kernelExports,
     {linkedPC, linkedPCTiming = false} = {}) {
-  if (linkedPC !== undefined && !['shadow', 'replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints'].includes(linkedPC))
+  if (linkedPC !== undefined && !['shadow', 'replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints', 'replay-offset-observe'].includes(linkedPC))
     throw Error('Unknown linked PC policy');
-  if (typeof linkedPCTiming !== 'boolean' || (linkedPCTiming && !['replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints'].includes(linkedPC)))
+  if (typeof linkedPCTiming !== 'boolean' || (linkedPCTiming && !['replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints', 'replay-offset-observe'].includes(linkedPC)))
     throw Error('Linked PC timing requires a replay policy');
   let calls = 0;
-  const indexedHints = linkedPC === 'replay-indexed-hints';
+  const offsetObserve = linkedPC === 'replay-offset-observe';
+  const observer = offsetObserve ? createLinkedPCOffsetObserver() : null;
+  const indexedHints = linkedPC === 'replay-indexed-hints' || offsetObserve;
   const fast = linkedPC === 'replay-fast' || linkedPC === 'replay-fast-hints' || indexedHints;
   const hints = linkedPC === 'replay-fast-hints' || indexedHints;
   const shadow = linkedPC === 'shadow' ? createLinkedPCShadow() : null;
-  const replay = ['replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints'].includes(linkedPC)
+  const replay = ['replay', 'replay-fast', 'replay-fast-hints', 'replay-indexed-hints', 'replay-offset-observe'].includes(linkedPC)
     ? createLinkedPCReplay({fastReject:fast}) : null;
   const timing = linkedPCTiming ? {inputCopies:0, inputCopyMs:0, inputReuses:0,
     memoInputCopies:0, memoInputCopyMs:0, lookupCalls:0, lookupMs:0,
@@ -43,6 +46,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const observed = Object.create(compiler, {
     linkedPCPolicy: {value:shadow},
     linkedPCReplay: {value:replay},
+    linkedPCOffsetObserver: {value:observer},
     linkedPCTiming: {value:timing},
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
@@ -81,6 +85,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     release() {
       shadow?.clear();
       replay?.clear();
+      observer?.clear();
       memo?.clear();
       linked?.snapshot.clear();
     },
@@ -88,7 +93,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, pcShadow:shadow?.snapshot() ?? null, pcReplay:replay?.snapshot() ?? null, pcTiming:timing ? {...timing} : null, stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, pcShadow:shadow?.snapshot() ?? null, pcReplay:replay?.snapshot() ?? null, pcOffsets:observer?.snapshot() ?? null, pcTiming:timing ? {...timing} : null, stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};

@@ -464,6 +464,7 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true, 
   };
   let requested = 0n, lastConsumed = 0, lastReplayed = false;
   const replay = compiler.linkedPCReplay;
+  const offsetObserver = compiler.linkedPCOffsetObserver;
   const timing = compiler.linkedPCTiming;
   function resetResult() {
     requested = 0n;
@@ -540,6 +541,7 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true, 
       consumed = compiler.getLastDecodedBytes();
     }
     const size = publish(mem, output, countPtr, result.block, result.telemetry.decoded);
+    if (offsetObserver && provenValue) offsetObserver.record(key, provenValue);
     if (replay && provenValue) {
       const rememberStarted = timing ? performance.now() : 0;
       replay.remember(key, provenValue);
