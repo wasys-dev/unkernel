@@ -54,12 +54,21 @@ function equalViewToCopy(view, copy) {
 // A single-page entry is keyed by PC; a two-page entry by PC and staged-page
 // base. Hits compare current guest bytes; owned input copies are made before
 // compilation can overwrite an aliased source region.
-export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
+export function createLinkedMemo(imports, getMemory, {
+  twoPage = false,
+  branchHints = false,
+  expanded = false,
+} = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
   }
   if (typeof getMemory !== 'function') throw new TypeError('createLinkedMemo requires getMemory');
   if (typeof twoPage !== 'boolean') throw new TypeError('twoPage must be a boolean');
+  if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
+  if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
+  if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
+  const maxEntries = expanded ? 16384 : MAX_ENTRIES;
+  const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
   const compileSinglePage = imports.compile_snapshot;
   const compileTwoPageOriginal = imports.compile_snapshot_2page;
@@ -68,6 +77,9 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
   }
   const takeConsumedBytes = imports.take_consumed_bytes;
   const getRequestedBranchPage = imports.get_requested_branch_page;
+  if (branchHints && typeof getRequestedBranchPage !== 'function') {
+    throw new TypeError('branchHints requires get_requested_branch_page');
+  }
   const entries = new Map();
   let lruHead = null;
   let lruTail = null;
@@ -79,6 +91,20 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
   let twoPageMisses = 0;
   let twoPageBypasses = 0;
   let twoPageEntryCount = 0;
+  let branchHintHits = 0;
+  let branchHintMisses = 0;
+  let branchHintBypasses = 0;
+  let branchHintEntryCount = 0;
+  // These JIT miss counters exclude status-5 branch-page requests. A miss is
+  // classified after the compiler returns so control requests don't pollute
+  // the regular compiled-module statistics.
+  let jitMissKeyAbsent = 0;
+  let jitMissInputChanged = 0;
+  let jitMissContextChanged = 0;
+  let jitMissTwoPageContentChanged = 0;
+  let jitMissOutputCapacity = 0;
+  let jitMissOutputUnavailable = 0;
+  let capacityEvictions = 0;
   let pendingConsumedBytes = 0;
   let pendingBranchPage = 0n;
 
@@ -99,7 +125,7 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     }
   }
 
-  function requestContext(args) {
+  function requestContext(args, memoryOverride = null) {
     const [pcArg, inputPtrArg, inputLengthArg, countPtrArg, outputPtrArg, capacityArg, limitArg] = args;
     const pc = guestPc(pcArg);
     const inputPtr = unsignedInteger(inputPtrArg);
@@ -113,7 +139,7 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
         inputLength === 0 || inputLength > MAX_SINGLE_PAGE_INPUT ||
         inputLength > PAGE_SIZE - Number(pc & 4095n)) return null;
 
-    const memory = getMemory();
+    const memory = memoryOverride ?? getMemory();
     if (!memory || !memory.buffer) return null;
     const buffer = memory.buffer;
     const memoryBytes = buffer.byteLength;
@@ -136,6 +162,32 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
       limit,
       pages: memoryBytes / MEMORY_PAGE_SIZE,
     };
+  }
+
+  // A branch hint has no output buffer or decoded-count side effect. Validate
+  // only the PC, full input span, instruction limit, and memory-page count.
+  function requestBranchHintContext(args) {
+    const [pcArg, inputPtrArg, inputLengthArg, , , , limitArg] = args;
+    const pc = guestPc(pcArg);
+    const inputPtr = unsignedInteger(inputPtrArg);
+    const inputLength = unsignedInteger(inputLengthArg);
+    const limit = unsignedInteger(limitArg);
+    if (pc === null || inputPtr === null || inputLength === null || limit === null || limit <= 1 ||
+        inputLength === 0 || inputLength > MAX_SINGLE_PAGE_INPUT ||
+        inputLength > PAGE_SIZE - Number(pc & 4095n)) return null;
+
+    const memory = getMemory();
+    if (!memory || !memory.buffer) return null;
+    const buffer = memory.buffer;
+    const memoryBytes = buffer.byteLength;
+    if (memoryBytes <= 0 || memoryBytes % MEMORY_PAGE_SIZE !== 0) return null;
+    let input;
+    try {
+      input = new Uint8Array(buffer, inputPtr, inputLength);
+    } catch {
+      return null;
+    }
+    return {memory, buffer, pc, input, inputLength, limit, pages: memoryBytes / MEMORY_PAGE_SIZE};
   }
 
   function requestTwoPageContext(args) {
@@ -186,35 +238,47 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     entry.next = null;
     payloadBytes -= entry.payloadBytes;
     if (entry.kind === 'two-page') --twoPageEntryCount;
+    if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
 
   function evictOldest() {
     if (!lruHead) return false;
     removeEntry(lruHead.key);
+    ++capacityEvictions;
     return true;
   }
 
   function tryHit(key, context, twoPageContext = null) {
     const activeBuffer = context.memory.buffer;
-    if (!activeBuffer || activeBuffer.byteLength !== context.pages * MEMORY_PAGE_SIZE) return false;
+    if (!activeBuffer || activeBuffer.byteLength !== context.pages * MEMORY_PAGE_SIZE) {
+      return 'context';
+    }
     const entry = entries.get(key);
-    if (!entry || entry.kind !== (twoPageContext ? 'two-page' : 'single') ||
-        entry.limit !== context.limit || entry.pages !== context.pages ||
-        entry.input.byteLength !== context.inputLength || !equalViewToCopy(context.input, entry.input) ||
-        entry.wasm.byteLength > context.capacity) return false;
-    if (twoPageContext && (entry.pageBase !== twoPageContext.pageBase ||
-        entry.pageLength !== twoPageContext.pageLength || entry.flags !== twoPageContext.flags ||
-        entry.page.byteLength !== twoPageContext.pageLength ||
-        !equalViewToCopy(twoPageContext.page, entry.page))) return false;
+    if (!entry || entry.kind !== (twoPageContext ? 'two-page' : 'single')) {
+      return 'key';
+    }
+    if (entry.limit !== context.limit || entry.pages !== context.pages ||
+        (twoPageContext && (entry.pageBase !== twoPageContext.pageBase ||
+          entry.pageLength !== twoPageContext.pageLength || entry.flags !== twoPageContext.flags))) {
+      return 'context';
+    }
+    if (entry.input.byteLength !== context.inputLength || !equalViewToCopy(context.input, entry.input)) {
+      return 'input';
+    }
+    if (entry.wasm.byteLength > context.capacity) return 'capacity';
+    if (twoPageContext && (entry.page.byteLength !== twoPageContext.pageLength ||
+        !equalViewToCopy(twoPageContext.page, entry.page))) {
+      return 'page';
+    }
 
     let output;
     let countView;
     try {
       output = new Uint8Array(activeBuffer, context.outputPtr, entry.wasm.byteLength);
       countView = new DataView(activeBuffer);
-      if (context.countPtr > activeBuffer.byteLength - 4) return false;
+      if (context.countPtr > activeBuffer.byteLength - 4) return 'output';
     } catch {
-      return false;
+      return 'output';
     }
     output.set(entry.wasm);
     countView.setUint32(context.countPtr, entry.decoded, true);
@@ -226,12 +290,42 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     return entry.wasm.byteLength;
   }
 
-  function insertEntry(key, kind, context, inputCopy, wasmBytes, decoded, consumed, twoPageContext = null, pageCopy = null) {
-    const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0);
-    if (payload > MAX_PAYLOAD_BYTES) return;
+  function recordJitMiss(reason) {
+    if (reason === 'key') ++jitMissKeyAbsent;
+    else if (reason === 'input') ++jitMissInputChanged;
+    else if (reason === 'context') ++jitMissContextChanged;
+    else if (reason === 'page') ++jitMissTwoPageContentChanged;
+    else if (reason === 'capacity') ++jitMissOutputCapacity;
+    else if (reason === 'output') ++jitMissOutputUnavailable;
+  }
+
+  function branchHintKey(context) {
+    return `branch-hint:${context.pc.toString(16)}:${context.limit}:${context.pages}`;
+  }
+
+  function tryBranchHint(context) {
+    const activeBuffer = context.memory.buffer;
+    if (!activeBuffer || activeBuffer.byteLength !== context.pages * MEMORY_PAGE_SIZE) return false;
+    const entry = entries.get(branchHintKey(context));
+    if (!entry || entry.kind !== 'branch-hint' || entry.limit !== context.limit ||
+        entry.pages !== context.pages || entry.input.byteLength !== context.inputLength ||
+        !equalViewToCopy(context.input, entry.input)) return false;
+    pendingConsumedBytes = 0;
+    pendingBranchPage = entry.requestedPage;
+    touch(entry);
+    ++hits;
+    ++branchHintHits;
+    return 5;
+  }
+
+  function insertEntry(key, kind, context, inputCopy, wasmBytes, decoded, consumed,
+                       twoPageContext = null, pageCopy = null, requestedPage = null) {
+    const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
+      (requestedPage !== null ? 8 : 0);
+    if (payload > maxPayloadBytes) return;
 
     removeEntry(key);
-    while (entries.size >= MAX_ENTRIES || payloadBytes + payload > MAX_PAYLOAD_BYTES) {
+    while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
       if (!evictOldest()) return;
     }
     const entry = {
@@ -249,6 +343,7 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
         flags: twoPageContext.flags,
         page: pageCopy,
       } : {}),
+      ...(kind === 'branch-hint' ? {requestedPage} : {}),
       payloadBytes: payload,
       prev: lruTail,
       next: null,
@@ -259,28 +354,53 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     lruTail = entry;
     payloadBytes += payload;
     if (kind === 'two-page') ++twoPageEntryCount;
+    if (kind === 'branch-hint') ++branchHintEntryCount;
   }
 
   function compileSnapshot(...args) {
     clearPending();
-    const context = requestContext(args);
+    const branchContext = branchHints ? requestBranchHintContext(args) : null;
+    const context = requestContext(args, branchContext?.memory ?? null);
+    if (branchHints) {
+      if (branchContext) {
+        const branchHit = tryBranchHint(branchContext);
+        if (branchHit !== false) return branchHit;
+        ++branchHintMisses;
+      } else {
+        ++branchHintBypasses;
+      }
+    }
     let inputCopy;
+    let missReason;
     if (context) {
       const hit = tryHit(context.pc, context);
-      if (hit !== false) return hit;
+      if (typeof hit === 'number') return hit;
+      missReason = hit;
       // Do this before the original import: its output region may alias input.
       inputCopy = context.input.slice();
       ++misses;
     } else {
       ++bypasses;
     }
+    const branchInputCopy = branchContext ? (inputCopy ?? branchContext.input.slice()) : null;
 
     const status = Reflect.apply(compileSinglePage, imports, args);
     captureAfterCall(status);
+    if (context && returnedLength(status) !== 5) recordJitMiss(missReason);
+    const branchInputStillCurrent = returnedLength(status) === 5 && branchContext && branchInputCopy &&
+      branchContext.memory.buffer.byteLength === branchContext.pages * MEMORY_PAGE_SIZE &&
+      equalViewToCopy(branchContext.input, branchInputCopy);
+    if (branchHints && branchInputStillCurrent && returnedLength(status) === 5) {
+      const requestedPage = guestPc(pendingBranchPage);
+      if (requestedPage !== null && requestedPage > 0n && (requestedPage & 4095n) === 0n) {
+        insertEntry(branchHintKey(branchContext), 'branch-hint', branchContext,
+          branchInputCopy, new Uint8Array(0), 0, 0, null, null, requestedPage);
+      }
+    }
     if (!context) return status;
 
     const length = returnedLength(status);
-    if (length === null || length < 8 || length === 5 || length > MAX_PAYLOAD_BYTES ||
+    if (length === null || length < 8 || length === 5 || length > maxPayloadBytes ||
         length > context.capacity || pendingBranchPage !== 0n) return status;
 
     let decoded;
@@ -297,7 +417,7 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     } catch {
       return status;
     }
-    if (inputCopy.byteLength + output.byteLength > MAX_PAYLOAD_BYTES) return status;
+    if (inputCopy.byteLength + output.byteLength > maxPayloadBytes) return status;
     insertEntry(context.pc, 'single', context, inputCopy, output, decoded, pendingConsumedBytes);
     return status;
   }
@@ -321,7 +441,8 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
 
     const key = `two-page:${context.pc.toString(16)}:${context.pageBase.toString(16)}`;
     const hit = tryHit(key, context, context);
-    if (hit !== false) return hit;
+    if (typeof hit === 'number') return hit;
+    const missReason = hit;
 
     // Both views can overlap the output region. Snapshot before the original
     // call stages page 2 or writes the generated module.
@@ -331,8 +452,9 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     ++twoPageMisses;
     const status = Reflect.apply(compileTwoPageOriginal, imports, args);
     captureAfterCall(status);
+    if (returnedLength(status) !== 5) recordJitMiss(missReason);
     const length = returnedLength(status);
-    if (length === null || length < 8 || length === 5 || length > MAX_PAYLOAD_BYTES ||
+    if (length === null || length < 8 || length === 5 || length > maxPayloadBytes ||
         length > context.capacity || pendingBranchPage !== 0n) return status;
 
     let decoded;
@@ -349,7 +471,7 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     } catch {
       return status;
     }
-    if (inputCopy.byteLength + pageCopy.byteLength + output.byteLength > MAX_PAYLOAD_BYTES) return status;
+    if (inputCopy.byteLength + pageCopy.byteLength + output.byteLength > maxPayloadBytes) return status;
     insertEntry(key, 'two-page', context, inputCopy, output, decoded, pendingConsumedBytes,
       context, pageCopy);
     return status;
@@ -383,12 +505,28 @@ export function createLinkedMemo(imports, getMemory, {twoPage = false} = {}) {
     get twoPageHits() { return twoPageHits; },
     get twoPageMisses() { return twoPageMisses; },
     get twoPageBypasses() { return twoPageBypasses; },
+    get branchHintsEnabled() { return branchHints; },
+    get branchHintEntries() { return branchHintEntryCount; },
+    get branchHintHits() { return branchHintHits; },
+    get branchHintMisses() { return branchHintMisses; },
+    get branchHintBypasses() { return branchHintBypasses; },
+    get jitMissKeyAbsent() { return jitMissKeyAbsent; },
+    get jitMissInputChanged() { return jitMissInputChanged; },
+    get jitMissContextChanged() { return jitMissContextChanged; },
+    get jitMissTwoPageContentChanged() { return jitMissTwoPageContentChanged; },
+    get jitMissOutputCapacity() { return jitMissOutputCapacity; },
+    get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
+    get capacityEvictions() { return capacityEvictions; },
+    get expandedEnabled() { return expanded; },
+    get maxEntries() { return maxEntries; },
+    get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
       twoPageEntryCount = 0;
+      branchHintEntryCount = 0;
     },
   });
   return {imports: wrappedImports, snapshot};

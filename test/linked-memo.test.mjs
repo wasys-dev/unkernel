@@ -107,6 +107,50 @@ function compileTwoPage(imports, {
 
 const mock = mockImports();
 const {imports, snapshot} = createLinkedMemo(mock.imports, () => memory);
+assert.equal(snapshot.branchHintsEnabled, false);
+assert.equal(snapshot.expandedEnabled, false);
+assert.equal(snapshot.maxEntries, 4096);
+assert.equal(snapshot.maxPayloadBytes, 8 * 1024 * 1024);
+
+// JIT miss diagnostics separate absent PCs, changed input, changed settings,
+// and insufficient output capacity. Status-5 controls are excluded.
+const diagnosticMemory = new WebAssembly.Memory({initial:2, maximum:4});
+const diagnosticMock = mockImports(diagnosticMemory);
+const {imports:diagnosticImports, snapshot:diagnosticSnapshot} =
+  createLinkedMemo(diagnosticMock.imports, () => diagnosticMemory);
+const diagnosticPc = 0x7100n;
+const diagnosticBytes = Uint8Array.from([1, 2, 3, 4]);
+assert.equal(compile(diagnosticImports, {pc:diagnosticPc, bytes:diagnosticBytes}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissKeyAbsent, 1);
+assert.equal(compile(diagnosticImports, {pc:diagnosticPc, bytes:diagnosticBytes}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissKeyAbsent, 1, 'a cache hit adds no miss count');
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc, bytes:Uint8Array.from([1, 2, 3, 5]),
+}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissInputChanged, 1);
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc, bytes:Uint8Array.from([1, 2, 3]),
+}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissInputChanged, 2, 'input length changes use the input bucket');
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc, bytes:Uint8Array.from([1, 2, 3]), limit:9,
+}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissContextChanged, 1, 'instruction limit changes use the context bucket');
+diagnosticMemory.grow(1);
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc, bytes:Uint8Array.from([1, 2, 3]), limit:9,
+}, diagnosticMemory), MODULE.byteLength);
+assert.equal(diagnosticSnapshot.jitMissContextChanged, 2, 'memory page count changes use the context bucket');
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc, bytes:Uint8Array.from([1, 2, 3]), limit:9, capacity:8,
+}, diagnosticMemory), 0);
+assert.equal(diagnosticSnapshot.jitMissOutputCapacity, 1);
+const absentBeforeStatus5 = diagnosticSnapshot.jitMissKeyAbsent;
+assert.equal(compile(diagnosticImports, {
+  pc:diagnosticPc + 4n, bytes:Uint8Array.from([0xe2, 2, 3, 4]),
+}, diagnosticMemory), 5);
+assert.equal(diagnosticSnapshot.jitMissKeyAbsent, absentBeforeStatus5,
+  'status-5 requests do not enter ordinary JIT miss counts');
 
 // A hit returns copied output and telemetry without invoking the compiler.
 assert.equal(compile(imports), MODULE.byteLength);
@@ -189,6 +233,7 @@ assert.equal(twoPageSnapshot.twoPageEnabled, true);
 assert.equal(compileTwoPage(twoPageImports, twoPageArgs, twoPageMemory), MODULE.byteLength);
 assert.equal(twoPageMock.twoPageCalls, 1);
 assert.equal(twoPageSnapshot.twoPageEntries, 1);
+assert.equal(twoPageSnapshot.jitMissKeyAbsent, 1);
 assert.deepEqual(new Uint8Array(twoPageMemory.buffer, OUTPUT, MODULE.byteLength), MODULE);
 assert.equal(twoPageImports.take_consumed_bytes(), 4);
 assert.equal(twoPageImports.get_requested_branch_page(), 0n);
@@ -210,14 +255,18 @@ assert.equal(compileTwoPage(twoPageImports, {
 assert.equal(twoPageMock.twoPageCalls, 2, 'all input bytes participate in the key');
 const pageB = pageA.slice();
 pageB[127] ^= 1;
-assert.equal(compileTwoPage(twoPageImports, {...twoPageArgs, pageBytes:pageB}, twoPageMemory), MODULE.byteLength);
+assert.equal(compileTwoPage(twoPageImports, {
+  ...twoPageArgs, bytes:Uint8Array.from([1, 2, 3, 5]), pageBytes:pageB,
+}, twoPageMemory), MODULE.byteLength);
 assert.equal(twoPageMock.twoPageCalls, 3, 'all staged page bytes participate in the key');
+assert.equal(twoPageSnapshot.jitMissTwoPageContentChanged, 1);
 assert.equal(compileTwoPage(twoPageImports, {...twoPageArgs, pageBase:0xa000n}, twoPageMemory), MODULE.byteLength);
 assert.equal(twoPageMock.twoPageCalls, 4, 'page base participates in the key');
 assert.equal(compileTwoPage(twoPageImports, {
   ...twoPageArgs, pageBase:0xa000n, flags:TWO_PAGE_BRANCH_FLAG | 1,
 }, twoPageMemory), MODULE.byteLength);
 assert.equal(twoPageMock.twoPageCalls, 5, 'all flags participate in the key');
+assert.equal(twoPageSnapshot.jitMissContextChanged, 1, 'staged flags use the context bucket');
 assert.equal(compileTwoPage(twoPageImports, {
   ...twoPageArgs, pageBase:0xa000n, limit:9, flags:TWO_PAGE_BRANCH_FLAG | 1,
 }, twoPageMemory), MODULE.byteLength);
@@ -263,6 +312,9 @@ assert.equal(twoPageMock.twoPageCalls, beforeInputAlias + 1, 'input/output alias
 
 const beforeTwoPageDecline = twoPageSnapshot.twoPageEntries;
 const beforeBranchRequest = twoPageMock.twoPageCalls;
+const jitMissesBeforeStatus5 = twoPageSnapshot.jitMissKeyAbsent + twoPageSnapshot.jitMissInputChanged +
+  twoPageSnapshot.jitMissContextChanged + twoPageSnapshot.jitMissTwoPageContentChanged +
+  twoPageSnapshot.jitMissOutputCapacity + twoPageSnapshot.jitMissOutputUnavailable;
 assert.equal(compileTwoPage(twoPageImports, {
   ...twoPageArgs, pc:0x2400n, pageBase:0xd000n,
   bytes:Uint8Array.from([0xe2, 2, 3, 4]),
@@ -272,6 +324,10 @@ assert.equal(twoPageImports.get_requested_branch_page(), 0x9000n);
 assert.equal(twoPageImports.take_consumed_bytes(), 0);
 assert.equal(twoPageSnapshot.twoPageEntries, beforeTwoPageDecline,
   'need-branch-page controls are never cached');
+assert.equal(twoPageSnapshot.jitMissKeyAbsent + twoPageSnapshot.jitMissInputChanged +
+  twoPageSnapshot.jitMissContextChanged + twoPageSnapshot.jitMissTwoPageContentChanged +
+  twoPageSnapshot.jitMissOutputCapacity + twoPageSnapshot.jitMissOutputUnavailable, jitMissesBeforeStatus5,
+  'two-page status-5 controls do not enter ordinary JIT miss counts');
 for (const first of [0xe1, 0xe3, 0xe4, 0xe5, 0xe6]) {
   assert.equal(compileTwoPage(twoPageImports, {
     ...twoPageArgs, pc:0x2400n, pageBase:0xd000n,
@@ -348,11 +404,14 @@ assert.ok(snapshot.entries < 2050);
 snapshot.clear();
 
 // Entry count stays bounded under many unique PCs.
+const evictionsBeforeEntryLimit = snapshot.capacityEvictions;
 for (let i = 0; i < 4097; ++i) {
   assert.equal(compile(imports, {pc: 0x10000n + BigInt(i) * 4n}), MODULE.byteLength);
 }
 assert.equal(snapshot.entries, 4096);
 assert.ok(snapshot.bytes <= 8 * 1024 * 1024);
+assert.equal(snapshot.capacityEvictions, evictionsBeforeEntryLimit + 1,
+  'entry-limit insertion increments the capacity eviction counter');
 
 // A hit refreshes true LRU order. Touch PC 0, insert one new PC, and ensure
 // PC 1 is evicted while the touched PC remains reusable.
@@ -385,6 +444,105 @@ sharedMemory.grow(1);
 assert.equal(compile(sharedImports, {pc:0x3300n, bytes:sharedBytes}, sharedMemory), MODULE.byteLength);
 assert.equal(sharedMock.compiles, 2, 'shared memory page count remains part of the key');
 assert.equal(sharedSnapshot.entries, 1);
+
+// Branch hints are full-input-authorized status-5 controls. They do not
+// produce a module, touch output/count buffers, or stage page bytes.
+const branchMemory = new WebAssembly.Memory({initial:2, maximum:4});
+const branchMock = mockImports(branchMemory);
+const {imports:branchImports, snapshot:branchSnapshot} =
+  createLinkedMemo(branchMock.imports, () => branchMemory, {twoPage:true, branchHints:true});
+const branchHintPc = 0x4400n;
+const branchHintBytes = Uint8Array.from([0xe2, 2, 3, 4]);
+const pageBeforeHint = new Uint8Array(PAGE_BYTES).fill(0x6b);
+new Uint8Array(branchMemory.buffer, PAGE_PTR, PAGE_BYTES).set(pageBeforeHint);
+new Uint8Array(branchMemory.buffer, OUTPUT, MODULE.byteLength).fill(0xa7);
+new DataView(branchMemory.buffer).setUint32(COUNT, 0x12345678, true);
+assert.equal(compile(branchImports, {pc:branchHintPc, bytes:branchHintBytes}, branchMemory), 5);
+assert.equal(branchMock.compiles, 1);
+assert.equal(branchSnapshot.branchHintEntries, 1);
+assert.equal(branchImports.take_consumed_bytes(), 0);
+assert.equal(branchImports.get_requested_branch_page(), 0x9000n);
+assert.equal(branchImports.get_requested_branch_page(), 0n, 'the hint is consumed once per request');
+assert.deepEqual(new Uint8Array(branchMemory.buffer, OUTPUT, MODULE.byteLength),
+  new Uint8Array(MODULE.byteLength).fill(0xa7));
+assert.equal(new DataView(branchMemory.buffer).getUint32(COUNT, true), 0x12345678);
+
+new Uint8Array(branchMemory.buffer, OUTPUT, MODULE.byteLength).fill(0xb8);
+new DataView(branchMemory.buffer).setUint32(COUNT, 0x87654321, true);
+assert.equal(compile(branchImports, {pc:branchHintPc, bytes:branchHintBytes, capacity:0}, branchMemory), 5);
+assert.equal(branchMock.compiles, 1, 'an exact hint avoids the second single-page compile');
+assert.equal(branchSnapshot.branchHintHits, 1);
+assert.equal(branchImports.take_consumed_bytes(), 0);
+assert.equal(branchImports.get_requested_branch_page(), 0x9000n);
+assert.equal(branchImports.get_requested_branch_page(), 0n);
+assert.deepEqual(new Uint8Array(branchMemory.buffer, OUTPUT, MODULE.byteLength),
+  new Uint8Array(MODULE.byteLength).fill(0xb8));
+assert.equal(new DataView(branchMemory.buffer).getUint32(COUNT, true), 0x87654321);
+assert.deepEqual(new Uint8Array(branchMemory.buffer, PAGE_PTR, PAGE_BYTES), pageBeforeHint,
+  'hint hits do not stage second-page bytes');
+
+const changedBranchInput = Uint8Array.from([0xe2, 2, 3, 5]);
+assert.equal(compile(branchImports, {pc:branchHintPc, bytes:changedBranchInput}, branchMemory), 5);
+assert.equal(branchMock.compiles, 2, 'the entire first-page byte sequence participates');
+assert.equal(compile(branchImports, {pc:branchHintPc + 4n, bytes:changedBranchInput}, branchMemory), 5);
+assert.equal(branchMock.compiles, 3, 'PC participates in the hint key');
+assert.equal(compile(branchImports, {pc:branchHintPc + 4n, bytes:changedBranchInput, limit:9}, branchMemory), 5);
+assert.equal(branchMock.compiles, 4, 'instruction limit participates in the hint key');
+branchMemory.grow(1);
+assert.equal(compile(branchImports, {pc:branchHintPc, bytes:changedBranchInput}, branchMemory), 5);
+assert.equal(branchMock.compiles, 5, 'memory page count participates in the hint key');
+
+// The existing two-page cache remains active and rechecks current page bytes.
+const branchStageArgs = {
+  pc:0x4300n, bytes:Uint8Array.from([1, 2, 3, 4]), pageBase:0xa000n,
+  pageBytes:new Uint8Array(PAGE_BYTES).fill(0x31),
+};
+assert.equal(compileTwoPage(branchImports, branchStageArgs, branchMemory), MODULE.byteLength);
+assert.equal(compileTwoPage(branchImports, branchStageArgs, branchMemory), MODULE.byteLength);
+assert.equal(branchMock.twoPageCalls, 1, 'branchHints preserves two-page module hits');
+assert.equal(branchSnapshot.twoPageHits, 1);
+const branchStageChanged = branchStageArgs.pageBytes.slice();
+branchStageChanged[117] ^= 1;
+assert.equal(compileTwoPage(branchImports, {...branchStageArgs, pageBytes:branchStageChanged}, branchMemory), MODULE.byteLength);
+assert.equal(branchMock.twoPageCalls, 2, 'staged-page bytes are revalidated on each two-page hit');
+
+// A matching branch hint does not answer either staged or declined retries;
+// both continue through compile_snapshot_2page and its normal staging checks.
+const branchPageRetry = {pc:branchHintPc, bytes:branchHintBytes, pageBase:0x9000n,
+  pageBytes:new Uint8Array(PAGE_BYTES).fill(0x4d)};
+const beforeBranchRetry = branchMock.twoPageCalls;
+assert.equal(compileTwoPage(branchImports, branchPageRetry, branchMemory), 5);
+assert.equal(branchMock.twoPageCalls, beforeBranchRetry + 1);
+assert.equal(branchImports.get_requested_branch_page(), 0x9000n);
+const beforeBranchDecline = branchMock.twoPageCalls;
+const beforeBranchFallbackSingle = branchMock.compiles;
+assert.equal(compileTwoPage(branchImports, {...branchPageRetry, flags:0}, branchMemory), 5);
+assert.equal(branchMock.twoPageCalls, beforeBranchDecline + 1);
+assert.equal(branchMock.compiles, beforeBranchFallbackSingle + 1,
+  'declined page retries use the original fallback compiler');
+assert.equal(branchSnapshot.branchHintHits, 1, 'two-page paths never consume a first-page hint');
+assert.equal(branchImports.get_requested_branch_page(), 0x9000n);
+assert.equal(branchImports.get_requested_branch_page(), 0n);
+assert.equal(branchImports.take_consumed_bytes(), 0);
+
+// Expanded mode raises the entry and byte ceilings for the same shared LRU,
+// including branch-hint snapshots.
+const expandedMemory = new WebAssembly.Memory({initial:2, maximum:4});
+const expandedMock = mockImports(expandedMemory);
+const {imports:expandedImports, snapshot:expandedSnapshot} = createLinkedMemo(
+  expandedMock.imports, () => expandedMemory, {twoPage:true, branchHints:true, expanded:true});
+assert.equal(expandedSnapshot.expandedEnabled, true);
+assert.equal(expandedSnapshot.maxEntries, 16384);
+assert.equal(expandedSnapshot.maxPayloadBytes, 32 * 1024 * 1024);
+const longBranchHint = new Uint8Array(PAGE_BYTES).fill(0xe2);
+for (let i = 0; i < 3000; ++i) {
+  assert.equal(compile(expandedImports, {
+    pc:0x1000000n + BigInt(i) * BigInt(PAGE_BYTES), bytes:longBranchHint,
+  }, expandedMemory), 5);
+}
+assert.equal(expandedSnapshot.branchHintEntries, 3000);
+assert.ok(expandedSnapshot.bytes > 8 * 1024 * 1024);
+assert.ok(expandedSnapshot.bytes <= 32 * 1024 * 1024);
 
 snapshot.clear();
 assert.equal(snapshot.entries, 0);
