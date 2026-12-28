@@ -97,6 +97,10 @@ function relocate(entry, pc) {
 export function createRelocationMemo() {
   const buckets = new Map();
   const lru = new Map();
+  // At most MAX_ENTRIES (4096) live contributors per counter. Collisions
+  // only cost a full lookup. A negative result skips even the string key.
+  const present = new Uint16Array(4096);
+  const index = (pc, bytes) => Number(pc & 4095n) ^ (bytes[0] << 4);
   const stats = {lookups:0, hits:0, misses:0, remembers:0, stored:0, rejected:0, evictions:0};
   let bytesUsed = 0;
   function remove(entry, eviction = false) {
@@ -104,11 +108,16 @@ export function createRelocationMemo() {
     if (!bucket?.delete(entry)) return;
     if (!bucket.size) buckets.delete(entry.bucket);
     lru.delete(entry);
+    present[index(entry.pc, entry.input)]--;
     bytesUsed -= entry.size;
     if (eviction) stats.evictions++;
   }
   function lookup(pc, bytes, limit, pages, profile) {
     stats.lookups++;
+    if (typeof pc !== 'bigint' || !(bytes instanceof Uint8Array) || !present[index(pc, bytes)]) {
+      stats.misses++;
+      return null;
+    }
     const key = keyInfo(pc, bytes, limit, pages, profile);
     if (key) {
       const bucket = buckets.get(key.bucket);
@@ -151,9 +160,10 @@ export function createRelocationMemo() {
     const entry = {pc, bucket:key.bucket, input, cir, size, mask:valid.relocationMask,
       consumedBytes:valid.consumedBytes, decoded:valid.decoded};
     bucket.add(entry); lru.set(entry, true); bytesUsed += size; stats.stored++;
+    present[index(pc, input)]++;
     return true;
   }
   function snapshot() { return {...stats, entries:lru.size, bytes:bytesUsed, limitBytes:MAX_BYTES}; }
-  function clear() { buckets.clear(); lru.clear(); bytesUsed = 0; }
+  function clear() { buckets.clear(); lru.clear(); present.fill(0); bytesUsed = 0; }
   return {lookup, remember, snapshot, clear};
 }
