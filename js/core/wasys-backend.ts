@@ -205,7 +205,6 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	let kernelRef: { exports?: Record<string, unknown> } | null = null;
 	const hostRuntime = await slotHostMod.createWafexHostRuntime(() => kernelRef, {
 		general: true,
-		reuseModules: pair?.mode === "hybrid",
 		snapshotBlock: snapshotBlockMod,
 		memory: () => memory,
 		multiblock: true,
