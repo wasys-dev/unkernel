@@ -5,6 +5,7 @@ import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
 import {createRelocationMemo} from './cir-relocation.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
+import {PC_PRERA_CI_ENABLED, PC_PRERA_CI_MODE} from './pc-prera-ci.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
   if (!['jit','memo','hybrid'].includes(mode)) throw Error('Unknown wafex execution mode');
@@ -24,7 +25,12 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
                                 {shadowRelocation = false} = {}) {
   if (typeof shadowRelocation !== 'boolean') throw new TypeError('shadowRelocation must be a boolean');
   const hybrid = mode === 'hybrid';
-  const relocationEnabled = hybrid && compiler.supportsCirRelocation === true;
+  if (PC_PRERA_CI_ENABLED && !hybrid)
+    throw Error('PC Pre-RA CI experiment requires hybrid execution');
+  if (PC_PRERA_CI_ENABLED && PC_PRERA_CI_MODE >= 2 && compiler.supportsCirRelocation !== true)
+    throw Error('PC relocation CI requires compiler relocation support');
+  const relocationEnabled = hybrid && (PC_PRERA_CI_ENABLED
+    ? PC_PRERA_CI_MODE >= 2 : compiler.supportsCirRelocation === true);
   if (shadowRelocation && !relocationEnabled)
     throw Error('CIR relocation shadow requires a supporting hybrid compiler');
   let calls = 0;
@@ -71,6 +77,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
       return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
+        ...(PC_PRERA_CI_ENABLED ? {preRA:compiler.getPreRAColdStats?.() ?? null} : {}),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null,

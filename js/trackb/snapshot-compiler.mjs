@@ -16,6 +16,38 @@ function randomFillSync(target) {
   }
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
+import {PC_PRERA_CI_ENABLED, PC_PRERA_CI_MODE, PC_PRERA_FLAGS} from './pc-prera-ci.mjs';
+
+const PRE_RA_STAT_NAMES = Object.freeze([
+  'exportHits', 'exportDeclines', 'totalRARuns', 'totalFrontendDecodes',
+  'reuseStores', 'reuseHits', 'reuseRejects', 'reuseInvalidations',
+]);
+
+function configurePreRACi(exports) {
+  const control = exports.WafexPreRAColdControl;
+  const stats = exports.WafexPreRAColdStats;
+  assert(typeof control === 'function' && control.length === 2 &&
+    typeof stats === 'function' && stats.length === 1,
+    'PC Pre-RA CI requires WafexPreRAColdControl(op, val) and WafexPreRAColdStats(slot)');
+  assert(control(0, 0n) === 0n, 'Pre-RA must default to OFF');
+  const mode = BigInt(PC_PRERA_FLAGS);
+  assert(control(1, mode) === mode && control(0, 0n) === mode,
+    'Pre-RA mode query mismatch');
+  assert(control(2, 0n) === 0n, 'Pre-RA stats reset rejected');
+  const readStats = () => {
+    const result = {mode:PC_PRERA_FLAGS, ciMode:PC_PRERA_CI_MODE};
+    for (let slot=0; slot<PRE_RA_STAT_NAMES.length; ++slot) {
+      const value = stats(slot);
+      assert(typeof value === 'bigint' && value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER),
+        'invalid Pre-RA stats slot ' + slot);
+      result[PRE_RA_STAT_NAMES[slot]] = Number(value);
+    }
+    return result;
+  };
+  const reset = readStats();
+  assert(PRE_RA_STAT_NAMES.every(name => reset[name] === 0), 'Pre-RA stats did not reset');
+  return readStats;
+}
 
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
@@ -244,10 +276,17 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__init_libc(view().getBigUint64(Number(args)+24,true),view().getBigUint64(Number(args)+32,true));
   e.__libc_start_init();
   e.__wasm_call_ctors();
+  if (PC_PRERA_CI_ENABLED && PC_PRERA_CI_MODE >= 2) {
+    assert(typeof e.WafexGetCirRelocationMaskV1 === 'function' &&
+      e.WafexGetCirRelocationMaskV1.length === 0,
+      'PC relocation CI requires WafexGetCirRelocationMaskV1()');
+  }
+  const readPreRAColdStats = PC_PRERA_CI_ENABLED ? configurePreRACi(e) : null;
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
   const api = {
+    ...(readPreRAColdStats ? {getPreRAColdStats:readPreRAColdStats} : {}),
     supportsCirRelocation:typeof e.WafexGetCirRelocationMaskV1 === 'function',
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
