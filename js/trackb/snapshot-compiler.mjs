@@ -409,6 +409,10 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         e.WafexCloseCompiler();
       }
     },
+    getLinkedPCObservation() {
+      if (closed || typeof e.WafexGetLinkedPCObservationV1 !== 'function') return null;
+      return e.WafexGetLinkedPCObservationV1();
+    },
     getLastDecodedBytes() {
       if (closed || typeof e.WafexGetLastDecodedBytes !== 'function') return 0;
       return e.WafexGetLastDecodedBytes() >>> 0;
@@ -451,7 +455,7 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
     tailChaining: true, mem32Table32: true,
   };
   let requested = 0n;
-  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage) {
+  function compile(mem, pc, ptr, length, countPtr, output, capacity, limit, branchPage, staged=false) {
     const bytes = new Uint8Array(mem.buffer, offset(ptr), offset(length)).slice();
     const result = compiler.compile(pc, bytes, Math.min(64, offset(limit)),
       mem.buffer.byteLength / 65536, {...options, branchPage});
@@ -461,6 +465,15 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       return 5;
     }
     if (result.block.length > offset(capacity)) return 0;
+    if (compiler.observeLinkedPC) {
+      const status = compiler.getLinkedPCObservation();
+      assert(Number.isInteger(status) && status >= 0 && status <= 5);
+      // Forced single stepping can include bytes past the current page and
+      // uses a different branch policy. It is outside this eligibility set.
+      compiler.observeLinkedPC({pc, input:bytes, limit:offset(limit),
+        pages:mem.buffer.byteLength / 65536, wasm:result.block, status, staged,
+        branchPage});
+    }
     new Uint8Array(mem.buffer, offset(output), result.block.length).set(result.block);
     new DataView(mem.buffer).setUint32(offset(countPtr), result.telemetry.decoded, true);
     return result.block.length;
@@ -491,7 +504,7 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true}=
       try {
         // The staging buffer can overlap the output region.
         compiler.stageBranchPage(pageBase, new Uint8Array(mem.buffer, offset(pagePtr), Number(pageLen)).slice());
-        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, true);
+        return compile(mem, pc, ptr, length, countPtr, output, capacity, limit, true, true);
       } finally {
         compiler.clearBranchPage();
       }

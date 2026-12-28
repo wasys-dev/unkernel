@@ -3,6 +3,7 @@
 // publication under the current mapping, and promotion of hot blocks.
 import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
+import {createLinkedPCObserver} from './linked-pc-observer.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -21,7 +22,14 @@ export function checkRuntime(kernel, compiler, mode) {
 
 export function createExecution(mode, compiler, createImports, memory, kernelExports) {
   let calls = 0;
+  const observer = createLinkedPCObserver();
+  let singleStep = 0, pageDeclined = 0;
   const observed = Object.create(compiler, {
+    observeLinkedPC: {value: value => {
+      if (value.limit <= 1) ++singleStep;
+      else if (!value.branchPage) ++pageDeclined;
+      else observer.record(value);
+    }},
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
   const imports = createImports(observed, memory);
@@ -55,6 +63,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       }} : {}),
     },
     release() {
+      observer.clear();
       memo?.clear();
       linked?.snapshot.clear();
     },
@@ -62,7 +71,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, pcCoverage:{...observer.snapshot(), singleStep, pageDeclined}, stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};
