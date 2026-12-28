@@ -62,7 +62,8 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, preRA:compiler.getPreRAColdStats?.() ?? null,
+        stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
         coldMemo:memo?.snapshot() ?? null};
