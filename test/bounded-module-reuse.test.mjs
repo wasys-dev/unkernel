@@ -135,6 +135,45 @@ test('shared input, intervening lookups and every tail length preserve exact mis
   assert.equal(cache.lookup(core).module, undefined);
 });
 
+test('colliding hints still compare every byte, refresh the LRU and expire on eviction', () => {
+  const cache = createBoundedModuleReuse({maxEntries: 3});
+  const values = [1, 2, 3, 4].map(value => {
+    const bytes = new Uint8Array(core.length + 68);
+    bytes.set(core);
+    bytes.set([0, 66, 0, value], core.length); // Only an unsampled custom-section byte changes.
+    return bytes;
+  });
+  const modules = values.map(v => new WebAssembly.Module(v));
+  const admit = i => assert(cache.publish(cache.lookup(values[i]), modules[i]));
+  admit(0);
+  admit(1);
+  admit(2);
+  assert.equal(cache.lookup(values[2]).module, modules[2]);
+  assert.equal(cache.snapshot().hintHits, 1);
+  assert.equal(cache.lookup(values[1]).module, modules[1]);
+  assert.equal(cache.snapshot().hintHits, 1);
+  assert.equal(cache.lookup(values[0]).module, modules[0]);
+  admit(3);
+  assert.equal(cache.lookup(values[2]).module, undefined);
+  assert.equal(cache.lookup(values[1]).module, modules[1]);
+  cache.clear();
+  assert.equal(cache.lookup(values[1]).module, undefined);
+});
+
+test('a sole entry cannot survive a byte-budget eviction through its hint', () => {
+  const a = withCustomByte(3);
+  const b = core;
+  const cache = createBoundedModuleReuse({maxBytes: a.length, maxSingleBytes: a.length});
+  for (const bytes of [a, b, a]) {
+    const ticket = cache.lookup(bytes);
+    assert.equal(ticket.module, undefined);
+    const module = cache.construct(ticket);
+    assert(cache.publish(ticket, module));
+    assert.equal(cache.lookup(bytes).module, module);
+  }
+  assert.equal(cache.snapshot().evictions, 2);
+});
+
 test('module reuse stays disabled unless explicitly requested', () => {
   const {host} = makeSlotHost(false);
   assert.equal(host.stats().boundedModuleReuse, undefined);
