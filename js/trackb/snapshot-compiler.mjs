@@ -280,6 +280,11 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__libc_start_init();
   e.__wasm_call_ctors();
   const readPreRAColdStats = configurePreRACi(e);
+  const cutoff = Number(process.env.WAFEX_PRERA_CUTOFF);
+  assert(Number.isInteger(cutoff) && cutoff >= 0);
+  const recent = [];
+  let seen = 0;
+  if (!cutoff) e.WafexPreRAColdControl(1, 0n);
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
@@ -344,9 +349,20 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       busy=true;
       let inWasm = true;
       try {
+        const before = coldProbe && seen < cutoff ? Number(e.WafexPreRAColdStats(0)) : -1;
         const status=coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
           ? e.WafexCompileSnapshot(0x4d430001)
           : e.WafexCompileSnapshot();
+        if (before >= 0 && Number(e.WafexPreRAColdStats(0)) !== before) {
+          seen++;
+          if (seen === cutoff) e.WafexPreRAColdControl(1, 0n);
+          const block = result?.block;
+          const n = Number(e.WafexGetLastDecodedBytes());
+          recent.push({seen,status,n,term:block?.[32],insns:result?.telemetry?.decoded,
+            ops:block ? Array.from({length:Math.min(32,Math.max(0,(block.length-40)/16))}, (_,i)=>block[40+i*16]):[],
+            prefix:Array.from(snapshot.subarray(0,Math.min(12,n)),b=>b.toString(16).padStart(2,'0')).join('')});
+          if (recent.length > 5) recent.shift();
+        }
         if (status===0 || status===4 || (coldTrial && status===6) || (coldProbe && status===7)) inWasm = false;
         if (status===0 && markerBatchExpected)
           assert(markerBatchReceived && markerCallbacks===1,
@@ -439,7 +455,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       }
     },
     getPreRAColdStats() {
-      return readPreRAColdStats();
+      return {...readPreRAColdStats(), cutoff, seen, recent};
     },
     close() {
       assert(!busy);
