@@ -59,6 +59,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   shortBlocks = false,
+  admission = 'all',
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -69,6 +70,43 @@ export function createLinkedMemo(imports, getMemory, {
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
+  if (!['all','second'].includes(admission)) throw new TypeError('Invalid memo admission');
+  // A direct mapped, bounded admission hint. It stores no bytes, modules, or
+  // authorization. Collisions can only change whether a freshly compiled
+  // result is retained. All hits still pass the full checks below.
+  const ghostSlots = admission === 'second' ? 32768 : 0;
+  const ghostPC = ghostSlots ? new BigUint64Array(ghostSlots) : null;
+  const ghostPage = ghostSlots ? new BigUint64Array(ghostSlots) : null;
+  const ghostLimit = ghostSlots ? new Uint32Array(ghostSlots) : null;
+  const ghostPages = ghostSlots ? new Uint32Array(ghostSlots) : null;
+  const ghostFlags = ghostSlots ? new Uint32Array(ghostSlots) : null;
+  let admissionRejects = 0;
+  let admissionRepeats = 0;
+  function seenBefore(context, second) {
+    const pc = context.pc;
+    const page = second?.pageBase ?? 0n;
+    const flags = second?.flags ?? 0;
+    const n = Number(pc);
+    const p = Number(page);
+    let h = (n >>> 0) ^ Math.floor(n / 0x100000000) ^
+      Math.imul(p >>> 0, 0x9e3779b1) ^ Math.floor(p / 0x100000000) ^
+      Math.imul(context.limit, 0x85ebca6b) ^ context.pages ^ flags;
+    h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
+    h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
+    const i = (h ^ (h >>> 16)) & (ghostSlots - 1);
+    if (ghostLimit[i] === context.limit && ghostPC[i] === pc && ghostPage[i] === page &&
+        ghostPages[i] === context.pages && ghostFlags[i] === flags) {
+      ++admissionRepeats;
+      return true;
+    }
+    ghostPC[i] = pc;
+    ghostPage[i] = page;
+    ghostLimit[i] = context.limit;
+    ghostPages[i] = context.pages;
+    ghostFlags[i] = flags;
+    ++admissionRejects;
+    return false;
+  }
   // A normal trace may terminate after its first instruction. A caller
   // requesting single-step execution still bypasses both lookups.
   const minDecoded = shortBlocks ? 1 : 2;
@@ -336,6 +374,9 @@ export function createLinkedMemo(imports, getMemory, {
     const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
       (requestedPage !== null ? 8 : 0);
     if (payload > maxPayloadBytes) return;
+    // Branch hints are cheap and avoid a separate compiler call; admit them
+    // immediately. Large translations need a second observation.
+    if (ghostSlots && kind !== 'branch-hint' && !seenBefore(context, twoPageContext)) return;
 
     removeEntry(key);
     while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
@@ -534,11 +575,21 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
+    get admission() { return admission; },
+    get admissionRejects() { return admissionRejects; },
+    get admissionRepeats() { return admissionRepeats; },
+    get admissionMetadataBytes() { return ghostSlots * 28; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
+      ghostLimit?.fill(0);
+      // Clear address metadata along with the translations.
+      ghostPC?.fill(0n);
+      ghostPage?.fill(0n);
+      ghostPages?.fill(0);
+      ghostFlags?.fill(0);
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
