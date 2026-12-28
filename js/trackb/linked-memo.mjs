@@ -3,6 +3,7 @@ import {sameBytes} from './same-bytes.mjs';
 
 const MAX_ENTRIES = 4096;
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_RECENT_EVICTED_KEYS = 16384;
 const MAX_SINGLE_PAGE_INPUT = 4096;
 const TWO_PAGE_BRANCH_FLAG = 0x01000000;
 const TWO_PAGE_BYTES = 4096;
@@ -58,6 +59,7 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
+  observeEvictedKeys = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -67,8 +69,13 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
+  if (typeof observeEvictedKeys !== 'boolean') throw new TypeError('observeEvictedKeys must be a boolean');
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
-  const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
+  // CI branch only. Keep the key count, replacement policy and validation fixed.
+  const limitMiB = typeof process !== 'undefined' && process.env?.WAFEX_CI_LINKED_MIB != null
+    ? Number(process.env.WAFEX_CI_LINKED_MIB) : 32;
+  if (![16, 32, 48, 64].includes(limitMiB)) throw new RangeError('unexpected CI linked memo budget');
+  const maxPayloadBytes = expanded ? limitMiB * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
   const compileSinglePage = imports.compile_snapshot;
   const compileTwoPageOriginal = imports.compile_snapshot_2page;
@@ -105,6 +112,14 @@ export function createLinkedMemo(imports, getMemory, {
   let jitMissOutputCapacity = 0;
   let jitMissOutputUnavailable = 0;
   let capacityEvictions = 0;
+  // Optional diagnostics only. Keep the memo's existing key (PC, or
+  // PC + page-two base), never input bytes, module bytes or output pointers.
+  // Insertion order tracks the most recent capacity evictions.
+  const recentEvictedKeys = observeEvictedKeys ? new Set() : null;
+  const evictionObservation = observeEvictedKeys ? {
+    singlePage:{inRecent:0, notInRecent:0},
+    twoPage:{inRecent:0, notInRecent:0},
+  } : null;
   let pendingConsumedBytes = 0;
   let pendingBranchPage = 0n;
 
@@ -243,6 +258,14 @@ export function createLinkedMemo(imports, getMemory, {
 
   function evictOldest() {
     if (!lruHead) return false;
+    if (recentEvictedKeys && (lruHead.kind === 'single' || lruHead.kind === 'two-page')) {
+      const key = lruHead.key;
+      recentEvictedKeys.delete(key);
+      recentEvictedKeys.add(key);
+      if (recentEvictedKeys.size > MAX_RECENT_EVICTED_KEYS) {
+        recentEvictedKeys.delete(recentEvictedKeys.values().next().value);
+      }
+    }
     removeEntry(lruHead.key);
     ++capacityEvictions;
     return true;
@@ -290,9 +313,15 @@ export function createLinkedMemo(imports, getMemory, {
     return entry.wasm.byteLength;
   }
 
-  function recordJitMiss(reason) {
-    if (reason === 'key') ++jitMissKeyAbsent;
-    else if (reason === 'input') ++jitMissInputChanged;
+  function recordJitMiss(reason, key, twoPageContext) {
+    if (reason === 'key') {
+      ++jitMissKeyAbsent;
+      if (recentEvictedKeys) {
+        const counts = twoPageContext ? evictionObservation.twoPage : evictionObservation.singlePage;
+        if (recentEvictedKeys.has(key)) ++counts.inRecent;
+        else ++counts.notInRecent;
+      }
+    } else if (reason === 'input') ++jitMissInputChanged;
     else if (reason === 'context') ++jitMissContextChanged;
     else if (reason === 'page') ++jitMissTwoPageContentChanged;
     else if (reason === 'capacity') ++jitMissOutputCapacity;
@@ -349,6 +378,9 @@ export function createLinkedMemo(imports, getMemory, {
       next: null,
     };
     entries.set(key, entry);
+    // Once inserted again, an absent key can only be attributed to a
+    // subsequent capacity eviction. Branch hints have a separate key space.
+    if (recentEvictedKeys && (kind === 'single' || kind === 'two-page')) recentEvictedKeys.delete(key);
     if (lruTail) lruTail.next = entry;
     else lruHead = entry;
     lruTail = entry;
@@ -386,7 +418,7 @@ export function createLinkedMemo(imports, getMemory, {
 
     const status = Reflect.apply(compileSinglePage, imports, args);
     captureAfterCall(status);
-    if (context && returnedLength(status) !== 5) recordJitMiss(missReason);
+    if (context && returnedLength(status) !== 5) recordJitMiss(missReason, context.pc, false);
     const branchInputStillCurrent = returnedLength(status) === 5 && branchContext && branchInputCopy &&
       branchContext.memory.buffer.byteLength === branchContext.pages * MEMORY_PAGE_SIZE &&
       equalViewToCopy(branchContext.input, branchInputCopy);
@@ -452,7 +484,7 @@ export function createLinkedMemo(imports, getMemory, {
     ++twoPageMisses;
     const status = Reflect.apply(compileTwoPageOriginal, imports, args);
     captureAfterCall(status);
-    if (returnedLength(status) !== 5) recordJitMiss(missReason);
+    if (returnedLength(status) !== 5) recordJitMiss(missReason, key, true);
     const length = returnedLength(status);
     if (length === null || length < 8 || length === 5 || length > maxPayloadBytes ||
         length > context.capacity || pendingBranchPage !== 0n) return status;
@@ -517,6 +549,17 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
+    get evictionObservation() {
+      if (!recentEvictedKeys) return null;
+      // These partition jitMissKeyAbsent by presence in the bounded recent
+      // eviction set. Key recurrence says nothing about byte/context reuse.
+      return {
+        maxRecentKeys:MAX_RECENT_EVICTED_KEYS,
+        recentKeys:recentEvictedKeys.size,
+        singlePage:{...evictionObservation.singlePage},
+        twoPage:{...evictionObservation.twoPage},
+      };
+    },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
@@ -527,6 +570,8 @@ export function createLinkedMemo(imports, getMemory, {
       payloadBytes = 0;
       twoPageEntryCount = 0;
       branchHintEntryCount = 0;
+      // Like the other counters, observations remain cumulative across clear.
+      recentEvictedKeys?.clear();
     },
   });
   return {imports: wrappedImports, snapshot};

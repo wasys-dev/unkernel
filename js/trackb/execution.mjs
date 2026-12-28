@@ -28,6 +28,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const hybrid = mode === 'hybrid';
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
     twoPage:true, branchHints:hybrid, expanded:hybrid,
+    observeEvictedKeys:typeof process !== 'undefined' && process.env?.WAFEX_CI_WASM_COMPILE_TIMING === '1',
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
