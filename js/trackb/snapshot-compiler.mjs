@@ -17,6 +17,41 @@ function randomFillSync(target) {
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
 
+// CI experiment only: 3 = Pre-RA + reuse, 1 = Pre-RA only, 0 = off.
+const PRE_RA_CI_MODE = 0;
+const PRE_RA_STAT_NAMES = Object.freeze([
+  'exportHits', 'exportDeclines', 'totalRARuns', 'totalFrontendDecodes',
+  'reuseStores', 'reuseHits', 'reuseRejects', 'reuseInvalidations',
+]);
+
+function configurePreRACi(exports) {
+  const control = exports.WafexPreRAColdControl;
+  const stats = exports.WafexPreRAColdStats;
+  assert(typeof control === 'function' && control.length === 2 &&
+    typeof stats === 'function' && stats.length === 1,
+    'Pre-RA CI experiment requires WafexPreRAColdControl(op, val) and WafexPreRAColdStats(slot)');
+  assert([0, 1, 3].includes(PRE_RA_CI_MODE), 'invalid Pre-RA CI mode');
+  assert(control(0, 0n) === 0n, 'Pre-RA must default to OFF');
+  const mode = BigInt(PRE_RA_CI_MODE);
+  assert(control(1, mode) === mode && control(0, 0n) === mode,
+    'Pre-RA mode query mismatch');
+  assert(control(2, 0n) === 0n, 'Pre-RA stats reset rejected');
+  // Slots 0..7 are the public experimental contract. Do not probe other slots.
+  const readStats = () => {
+    const result = {mode:PRE_RA_CI_MODE};
+    for (let slot=0; slot<PRE_RA_STAT_NAMES.length; ++slot) {
+      const value = stats(slot);
+      assert(typeof value === 'bigint' && value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER),
+        'invalid Pre-RA stats slot ' + slot);
+      result[PRE_RA_STAT_NAMES[slot]] = Number(value);
+    }
+    return result;
+  };
+  const reset = readStats();
+  assert(PRE_RA_STAT_NAMES.every(name => reset[name] === 0), 'Pre-RA stats did not reset');
+  return readStats;
+}
+
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
 // memory-indirect CALL or MOVS).
@@ -244,6 +279,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__init_libc(view().getBigUint64(Number(args)+24,true),view().getBigUint64(Number(args)+32,true));
   e.__libc_start_init();
   e.__wasm_call_ctors();
+  const readPreRAColdStats = configurePreRACi(e);
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
@@ -401,6 +437,9 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         markerBatchReceived=false;
         coldDecline=undefined;
       }
+    },
+    getPreRAColdStats() {
+      return readPreRAColdStats();
     },
     close() {
       assert(!busy);
