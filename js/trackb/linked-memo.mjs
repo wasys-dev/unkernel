@@ -104,6 +104,8 @@ export function createLinkedMemo(imports, getMemory, {
   let jitMissTwoPageContentChanged = 0;
   let jitMissOutputCapacity = 0;
   let jitMissOutputUnavailable = 0;
+  let moduleOutputs = 0;
+  let branchRequests = 0;
   let capacityEvictions = 0;
   let pendingConsumedBytes = 0;
   let pendingBranchPage = 0n;
@@ -118,6 +120,9 @@ export function createLinkedMemo(imports, getMemory, {
       ? Reflect.apply(getRequestedBranchPage, imports, [])
       : 0n;
     const length = returnedLength(status);
+    // This hook runs only on real compiler returns, never on memo hits.
+    if (length !== null && length >= 8) ++moduleOutputs;
+    if (length === 5) ++branchRequests;
     // 5 requests a branch page. Negative/zero statuses and all control results
     // carry no reusable module or consumed-byte telemetry.
     if (length !== null && length >= 8 && length !== 5 && typeof takeConsumedBytes === 'function') {
@@ -495,6 +500,8 @@ export function createLinkedMemo(imports, getMemory, {
   }
 
   const snapshot = Object.freeze({
+    get moduleOutputs() { return moduleOutputs; },
+    get branchRequests() { return branchRequests; },
     get entries() { return entries.size; },
     get bytes() { return payloadBytes; },
     get hits() { return hits; },
