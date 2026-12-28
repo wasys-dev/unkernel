@@ -135,7 +135,10 @@ test('witness and module retention have separate hard limits', () => {
   // Cache bookkeeping only; the module object is never executed.
   for (let i = 0; i < 9000; ++i) {
     const bytes = new Uint8Array(1024);
-    new DataView(bytes.buffer).setUint32(0, i, true);
+    // The bounded hash samples offsets 0 and 16 for a 1024-byte input.
+    // Vary both so distinct entries reach the eviction limits.
+    bytes[0] = i & 255;
+    bytes[16] = (i >>> 8) & 255;
     const first = cache.lookup(bytes);
     cache.publish(first, {});
     const second = cache.lookup(bytes);
