@@ -584,3 +584,38 @@ for (const shortBlocks of [false, true]) {
   snapshot.clear();
   assert.equal(snapshot.bytes, 0);
 }
+
+// An overlapping suffix keeps the old immutable bytes alive on replacement.
+// The earlier full range can change while the later PC still matches.
+{
+  const m = mockImports();
+  const {imports: api, snapshot: s} = createLinkedMemo(m.imports, () => memory,
+    {twoPage:true, sharedBacking:true});
+  const call = (pc, data) => compile(api, {pc,bytes:Uint8Array.from(data)});
+  call(0x1200n,[1,2,3,4]);
+  call(0x1202n,[3,4]);
+  assert.equal(s.backingBytes,4);
+  assert.equal(s.sharedViews,1);
+  assert.equal(s.bytes,4+MODULE.length*2);
+  call(0x1200n,[1,2,3,5]);
+  assert.equal(s.backingBytes,8);
+  call(0x1202n,[3,4]);
+  assert.equal(m.compiles,3);
+  call(0x1202n,[3,5]);
+  assert.equal(m.compiles,4);
+  assert.equal(s.backingBytes,4);
+  const page = new Uint8Array(PAGE_BYTES);
+  compileTwoPage(api,{pc:0x2300n,pageBytes:page});
+  compileTwoPage(api,{pc:0x2400n,pageBytes:page});
+  assert.equal(s.backingBytes,12+PAGE_BYTES);
+  page[4095] = 1;
+  compileTwoPage(api,{pc:0x2300n,pageBytes:page});
+  assert.equal(s.backingBytes,12+PAGE_BYTES*2);
+  assert.equal(m.twoPageCalls,3);
+  for (let i=0;i<5000;++i) call(0x10000n+BigInt(i*4),[2,3,4,5]);
+  assert.equal(s.entries,s.maxEntries);
+  assert.equal(s.backingKeys,s.entries);
+  assert.equal(s.bytes,s.entries*(4+MODULE.length));
+  s.clear();
+  assert.equal(s.backingBytes+s.backingKeys+s.bytes,0);
+}

@@ -22,7 +22,7 @@ export function checkRuntime(kernel, compiler, mode) {
 }
 
 export function createExecution(mode, compiler, createImports, memory, kernelExports,
-    {linkedPC, linkedPCTiming = false, linkedBudgetMiB} = {}) {
+    {linkedPC, linkedPCTiming = false, linkedBudgetMiB, sharedBacking = false} = {}) {
   if (linkedPC !== undefined && !['shadow', 'replay', 'replay-fast', 'replay-fast-hints'].includes(linkedPC))
     throw Error('Unknown linked PC policy');
   if (typeof linkedPCTiming !== 'boolean' || (linkedPCTiming && !['replay', 'replay-fast', 'replay-fast-hints'].includes(linkedPC)))
@@ -49,7 +49,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
     // A hint only repeats a second-page request after an exact PC/input
     // comparison. The kernel must fetch and authorize that page as usual.
-    twoPage:true, shortBlocks:true, branchHints:hybrid || hints, expanded:hybrid, budgetMiB:linkedBudgetMiB, timing,
+    twoPage:true, shortBlocks:true, branchHints:hybrid || hints, expanded:hybrid, budgetMiB:linkedBudgetMiB, sharedBacking, timing,
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;

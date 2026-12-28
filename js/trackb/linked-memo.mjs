@@ -60,6 +60,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   budgetMiB = expanded ? 32 : 8,
+  sharedBacking = false,
   shortBlocks = false,
   timing = null,
 } = {}) {
@@ -93,6 +94,41 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('branchHints requires get_requested_branch_page');
   }
   const entries = new Map();
+  // The index is local to this VM. It owns no references after eviction.
+  // Only immutable pre-compile copies are pooled. A matching end address
+  // is a candidate for storage sharing, never an execution cache hit.
+  const byEnd = sharedBacking ? new Map() : null;
+  let sharedViews = 0;
+  let backingBytes = 0;
+  let savedBytes = 0;
+  function retain(pc, copy) {
+    const end = pc + BigInt(copy.length);
+    const previous = byEnd.get(end);
+    if (previous && previous.bytes.length >= copy.length) {
+      const view = previous.bytes.subarray(previous.bytes.length - copy.length);
+      if (sameBytes(view, copy)) {
+        ++previous.refs;
+        ++sharedViews;
+        savedBytes += copy.length;
+        return {backing:previous, view};
+      }
+    }
+    // A larger or different range replaces just the index. Old live views
+    // keep their original storage and stay charged until their last use.
+    const backing = {end, bytes:copy, refs:1};
+    byEnd.set(end, backing);
+    backingBytes += copy.length;
+    payloadBytes += copy.length;
+    return {backing, view:copy};
+  }
+  function release(ref) {
+    if (!ref) return;
+    const {backing} = ref;
+    if (--backing.refs !== 0) return;
+    if (byEnd.get(backing.end) === backing) byEnd.delete(backing.end);
+    backingBytes -= backing.bytes.length;
+    payloadBytes -= backing.bytes.length;
+  }
   let lruHead = null;
   let lruTail = null;
   let payloadBytes = 0;
@@ -258,6 +294,10 @@ export function createLinkedMemo(imports, getMemory, {
     entry.prev = null;
     entry.next = null;
     payloadBytes -= entry.payloadBytes;
+    if (byEnd) {
+      release(entry.first);
+      release(entry.second);
+    }
     if (entry.kind === 'two-page') --twoPageEntryCount;
     if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
@@ -343,18 +383,29 @@ export function createLinkedMemo(imports, getMemory, {
 
   function insertEntry(key, kind, context, inputCopy, wasmBytes, decoded, consumed,
                        twoPageContext = null, pageCopy = null, requestedPage = null) {
-    const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
-      (requestedPage !== null ? 8 : 0);
-    if (payload > maxPayloadBytes) return;
+    const metadata = wasmBytes.byteLength + (requestedPage !== null ? 8 : 0);
+    const unshared = inputCopy.byteLength + (pageCopy?.byteLength ?? 0);
+    if (metadata + unshared > maxPayloadBytes) return;
 
+    // Retain before removing the previous entry or trimming LRU victims:
+    // either may own the only other reference to one of these copies.
+    const first = byEnd && retain(context.pc, inputCopy);
+    const second = byEnd && pageCopy && retain(twoPageContext.pageBase, pageCopy);
+    const payload = metadata + (byEnd ? 0 : unshared);
     removeEntry(key);
     while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
-      if (!evictOldest()) return;
+      if (!evictOldest()) {
+        release(first);
+        release(second);
+        return;
+      }
     }
     const entry = {
       key,
       kind,
-      input: inputCopy,
+      first,
+      second,
+      input: first ? first.view : inputCopy,
       wasm: wasmBytes,
       decoded,
       consumed,
@@ -364,7 +415,7 @@ export function createLinkedMemo(imports, getMemory, {
         pageBase: twoPageContext.pageBase,
         pageLength: twoPageContext.pageLength,
         flags: twoPageContext.flags,
-        page: pageCopy,
+        page: second ? second.view : pageCopy,
       } : {}),
       ...(kind === 'branch-hint' ? {requestedPage} : {}),
       payloadBytes: payload,
@@ -529,6 +580,10 @@ export function createLinkedMemo(imports, getMemory, {
     get branchRequests() { return branchRequests; },
     get entries() { return entries.size; },
     get bytes() { return payloadBytes; },
+    get backingBytes() { return backingBytes; },
+    get backingKeys() { return byEnd?.size ?? 0; },
+    get sharedViews() { return sharedViews; },
+    get savedCopyBytes() { return savedBytes; },
     get hits() { return hits; },
     get misses() { return misses; },
     get bypasses() { return bypasses; },
@@ -554,6 +609,8 @@ export function createLinkedMemo(imports, getMemory, {
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
+      byEnd?.clear();
+      backingBytes = 0;
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
