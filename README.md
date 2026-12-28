@@ -28,15 +28,15 @@ explains the design.
   <img alt="Linux programs run on kwemu, an aarch64 CPU linked into the Linux kernel, built together into unkernel.wasm, which talks to the JavaScript SDK" src="assets/architecture.svg" width="760">
 </p>
 
-## `@wasys-dev/unkernel` (Pure-MIT DAG & On-Demand Asset Loading)
+## Wasys x86-64 SDK
 
-This fork is staged as **`@wasys-dev/unkernel@0.3.0-alpha.1`** (MIT) in a 3-package acyclic DAG with zero embedded GPL binaries in the published `dist/` tarballs:
+Install `@wasys-dev/unkernel@0.3.0-alpha.1` for the standalone SDK. The [Wasys entry point](https://github.com/wasys-dev/wasys#start-in-nodejs) re-exports the same functions. Both use the same runtime. The MIT SDK packages download the Linux kernel and disk image separately.
 
-- **DAG:** `wasys/unkernel` → `@wasys-dev/unkernel` → `@wasys-dev/core` (zero circular peer, zero reverse import).
-- **Entry contracts (identical `===` function references):**
-  - `import { createKernel, fetchDistro } from "wasys/unkernel"` — thin re-export of `@wasys-dev/unkernel` (root `wasys` entrypoint and CLI are intentionally excluded in `v0.1.0`).
+- `@wasys-dev/wasys` depends on `@wasys-dev/unkernel`, which depends on `@wasys-dev/core`.
+- Node.js imports share the same functions.
+  - `import { createKernel, fetchDistro } from "@wasys-dev/wasys/unkernel"` — thin re-export of `@wasys-dev/unkernel` for Node.js. In browsers this entry exports only `createKernel`.
   - `import { createKernel, fetchDistro } from "@wasys-dev/unkernel"` — standalone scoped fork SDK.
-- The Node SDK defaults to x86_64 and fetches the kernel, initramfs, compiler and Alpine image from the paired [Wasys release](https://github.com/wasys-dev/wasys/releases/tag/v0.1.0). Before that release is available, use a mirror. The SDK verifies the three runtime asset digests before compilation. Distro images are checked against distros.json.
+- The Node SDK defaults to x86_64 and fetches the kernel, initramfs, compiler and Alpine image from the paired [Wasys release](https://github.com/wasys-dev/wasys/releases/tag/v0.1.0). The SDK verifies the three runtime asset digests before compilation. Distro images are checked against distros.json.
 - A mirror can provide x86_64/hybrid/kernel32.wasm, x86_64/initramfs-alpine-rc.cpio and x86_64/wafex/compiler.wasm under WASYS_ASSET_BASE_URL or assets.baseUrl. Set UNKERNEL_RELEASE_URL separately for the distro index and images. Use a CORS-enabled mirror for browser deployments.
 - The upstream performance figures and examples below describe the upstream implementation. They do not measure this fork's x86_64 backend.
 
