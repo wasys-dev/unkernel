@@ -73,3 +73,49 @@ test('owned handoff preserves original source through aliased output and consume
   assert.equal(timing.compileEligibleCalls,1);
   assert.equal(memo.snapshot.replayedOutputs,1);
 });
+
+test('a cached page request still requires a fresh second page and respects single step', () => {
+  const memory = new WebAssembly.Memory({initial:2});
+  const ram = new Uint8Array(memory.buffer);
+  ram.set(input,32);
+  ram[4096] = 11;
+  let staged = null, calls = 0;
+  const compiler = {
+    stageBranchPage(base, page) { assert.equal(base,0x9000n); staged = page.slice(); },
+    clearBranchPage() { staged = null; },
+    getLastDecodedBytes:()=>4,
+    compile(pc, bytes, limit, pages, options) {
+      ++calls;
+      if (options.branchPage && !staged) return {needBranchPage:0x9000n};
+      const block = new Uint8Array(12);
+      block[11] = staged?.[0] ?? 0;
+      return {block,telemetry:{decoded:limit === 1 ? 1 : 3}};
+    },
+  };
+  const imports = createSnapshotImports(compiler,()=>memory,{reuseOwnedInput:true});
+  const memo = createLinkedMemo(imports,()=>memory,{twoPage:true,branchHints:true,shortBlocks:true});
+  const single = limit => memo.imports.compile_snapshot(0x1100n,32n,8,9000n,16384n,64,limit);
+  const two = () => memo.imports.compile_snapshot_2page(0x1100n,32n,8,0x9000n,4096n,4096,
+    9000n,16384n,64,8,0x01000000);
+  assert.equal(single(8),5);
+  assert.equal(memo.imports.get_requested_branch_page(),0x9000n);
+  assert.equal(two(),12);
+  assert.equal(ram[16395],11);
+  assert.equal(calls,2);
+  assert.equal(single(8),5);
+  assert.equal(memo.imports.get_requested_branch_page(),0x9000n);
+  assert.equal(two(),12);
+  assert.equal(calls,2);
+  ram[4096] = 22;
+  assert.equal(single(8),5);
+  assert.equal(memo.imports.get_requested_branch_page(),0x9000n);
+  assert.equal(two(),12);
+  assert.equal(ram[16395],22);
+  assert.equal(calls,3);
+  ram[32] ^= 1;
+  assert.equal(single(8),5);
+  assert.equal(calls,4);
+  assert.equal(single(1),12);
+  assert.equal(calls,5);
+  assert.equal(memo.snapshot.branchHintHits,2);
+});

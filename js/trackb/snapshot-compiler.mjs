@@ -515,6 +515,10 @@ export function createSnapshotImports(compiler, getMemory, {traceBranches=true, 
       const elapsed = performance.now() - compileStarted;
       if (key) { ++timing.compileEligibleCalls; timing.compileEligibleMs += elapsed; }
       else { ++timing.compileOtherCalls; timing.compileOtherMs += elapsed; }
+      // Subset of the compile buckets above; never add it to their total.
+      if (result.needBranchPage !== undefined) {
+        ++timing.compileBranchCalls; timing.compileBranchMs += elapsed;
+      }
     }
     if (result.needPage !== undefined) return -1;
     if (result.needBranchPage !== undefined) {

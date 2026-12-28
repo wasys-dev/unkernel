@@ -23,17 +23,20 @@ export function checkRuntime(kernel, compiler, mode) {
 
 export function createExecution(mode, compiler, createImports, memory, kernelExports,
     {linkedPC, linkedPCTiming = false} = {}) {
-  if (linkedPC !== undefined && !['shadow', 'replay', 'replay-fast'].includes(linkedPC))
+  if (linkedPC !== undefined && !['shadow', 'replay', 'replay-fast', 'replay-fast-hints'].includes(linkedPC))
     throw Error('Unknown linked PC policy');
-  if (typeof linkedPCTiming !== 'boolean' || (linkedPCTiming && !['replay', 'replay-fast'].includes(linkedPC)))
+  if (typeof linkedPCTiming !== 'boolean' || (linkedPCTiming && !['replay', 'replay-fast', 'replay-fast-hints'].includes(linkedPC)))
     throw Error('Linked PC timing requires a replay policy');
   let calls = 0;
+  const fast = linkedPC === 'replay-fast' || linkedPC === 'replay-fast-hints';
+  const hints = linkedPC === 'replay-fast-hints';
   const shadow = linkedPC === 'shadow' ? createLinkedPCShadow() : null;
-  const replay = ['replay', 'replay-fast'].includes(linkedPC)
-    ? createLinkedPCReplay({fastReject:linkedPC === 'replay-fast'}) : null;
+  const replay = ['replay', 'replay-fast', 'replay-fast-hints'].includes(linkedPC)
+    ? createLinkedPCReplay({fastReject:fast}) : null;
   const timing = linkedPCTiming ? {inputCopies:0, inputCopyMs:0, inputReuses:0,
     memoInputCopies:0, memoInputCopyMs:0, lookupCalls:0, lookupMs:0,
     compileEligibleCalls:0, compileEligibleMs:0, compileOtherCalls:0, compileOtherMs:0,
+    compileBranchCalls:0, compileBranchMs:0,
     rememberCalls:0, rememberMs:0, publishCalls:0, publishMs:0} : null;
   const observed = Object.create(compiler, {
     linkedPCPolicy: {value:shadow},
@@ -41,10 +44,12 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     linkedPCTiming: {value:timing},
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
-  const imports = createImports(observed, memory, {reuseOwnedInput:linkedPC === 'replay-fast'});
+  const imports = createImports(observed, memory, {reuseOwnedInput:fast});
   const hybrid = mode === 'hybrid';
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
-    twoPage:true, shortBlocks:true, branchHints:hybrid, expanded:hybrid, timing,
+    // A hint only repeats a second-page request after an exact PC/input
+    // comparison. The kernel must fetch and authorize that page as usual.
+    twoPage:true, shortBlocks:true, branchHints:hybrid || hints, expanded:hybrid, timing,
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
