@@ -3,6 +3,7 @@
 // publication under the current mapping, and promotion of hot blocks.
 import {createColdBridge, readCirExecStats} from './cir-bridge.mjs';
 import {createCirMemo} from './cir-memo.mjs';
+import {createColdProbeHints} from './cold-probe-hints.mjs';
 import {createLinkedMemo} from './linked-memo.mjs';
 
 export function checkRuntime(kernel, compiler, mode) {
@@ -31,8 +32,9 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
+  const declineMemo = hybrid && false ? createColdProbeHints() : null;
   const bridge = hybrid && createColdBridge({
-    compiler, memory, kernelExports, memo, trialEnabled:true, probe:true,
+    compiler, memory, kernelExports, memo, declineMemo, trialEnabled:true, probe:true,
     timingEnabled:false, linkedFallback:backend.compile_snapshot,
   });
   let configured = false;
@@ -56,6 +58,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     },
     release() {
       memo?.clear();
+      declineMemo?.clear();
       linked?.snapshot.clear();
     },
     snapshot() {
@@ -66,6 +69,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
         stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
+        probeHints:declineMemo?.snapshot() ?? null,
         coldMemo:memo?.snapshot() ?? null};
     },
   };

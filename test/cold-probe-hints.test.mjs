@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import {createColdProbeHints} from '../js/trackb/cold-probe-hints.mjs';
+const hints = createColdProbeHints();
+const input = Uint8Array.of(0xe8,0x10,0,0,0,0xc3);
+const original = input.slice();
+assert(!hints.remember(0x1000n,input,32,8192,'need_page',''));
+assert(hints.remember(0x1000n,input,32,8192,'unsupported_call_exit','ExitFunction'));
+input[5]++;
+assert(!hints.lookup(0x1000n,input,32,8192));
+assert(hints.lookup(0x1000n,original,32,8192));
+assert(hints.lookup(0x3000n,original,32,8192));
+assert(!hints.lookup(0x3001n,original,32,8192));
+assert(!hints.lookup(0x3000n,original,64,8192));
+assert(!hints.lookup(0x3000n,original,32,8193));
+assert.equal(hints.snapshot().moved,1);
+assert(!hints.remember(0x1ffen,original,32,8192,'unsupported_call_exit','ExitFunction'));
+hints.clear();
+assert.equal(hints.snapshot().bytesHeld,0);
+assert(!hints.lookup(0x3000n,original,32,8192));
