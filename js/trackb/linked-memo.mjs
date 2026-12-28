@@ -58,7 +58,6 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
-  segmented = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -68,13 +67,8 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
-  if (typeof segmented !== 'boolean') throw new TypeError('segmented must be a boolean');
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
-  // Reserve a quarter of both budgets for first-seen entries. Large entries
-  // that cannot fit in the protected budget remain on probation.
-  const protectedMaxEntries = Math.floor(maxEntries * 3 / 4);
-  const protectedMaxBytes = Math.floor(maxPayloadBytes * 3 / 4);
 
   const compileSinglePage = imports.compile_snapshot;
   const compileTwoPageOriginal = imports.compile_snapshot_2page;
@@ -89,17 +83,7 @@ export function createLinkedMemo(imports, getMemory, {
   const entries = new Map();
   let lruHead = null;
   let lruTail = null;
-  let protectedHead = null;
-  let protectedTail = null;
   let payloadBytes = 0;
-  let probationEntries = 0;
-  let probationBytes = 0;
-  let protectedEntries = 0;
-  let protectedBytes = 0;
-  let segmentPromotions = 0;
-  let segmentDemotions = 0;
-  let probationEvictions = 0;
-  let protectedEvictions = 0;
   let hits = 0;
   let misses = 0;
   let bypasses = 0;
@@ -230,110 +214,36 @@ export function createLinkedMemo(imports, getMemory, {
     return {...context, pageBase, pagePtr, pageLength, flags, page};
   }
 
-  function unlink(entry) {
-    if (segmented && entry.protected) {
-      if (entry.prev) entry.prev.next = entry.next;
-      else protectedHead = entry.next;
-      if (entry.next) entry.next.prev = entry.prev;
-      else protectedTail = entry.prev;
-      --protectedEntries;
-      protectedBytes -= entry.payloadBytes;
-    } else {
-      if (entry.prev) entry.prev.next = entry.next;
-      else lruHead = entry.next;
-      if (entry.next) entry.next.prev = entry.prev;
-      else lruTail = entry.prev;
-      if (segmented) {
-        --probationEntries;
-        probationBytes -= entry.payloadBytes;
-      }
-    }
-    entry.prev = null;
-    entry.next = null;
-  }
-
-  function appendProbation(entry) {
+  function touch(entry) {
+    if (entry === lruTail) return;
+    if (entry.prev) entry.prev.next = entry.next;
+    else lruHead = entry.next;
+    if (entry.next) entry.next.prev = entry.prev;
     entry.prev = lruTail;
     entry.next = null;
     if (lruTail) lruTail.next = entry;
     else lruHead = entry;
     lruTail = entry;
-    if (segmented) {
-      entry.protected = false;
-      ++probationEntries;
-      probationBytes += entry.payloadBytes;
-    }
-  }
-
-  function appendProtected(entry) {
-    entry.protected = true;
-    entry.prev = protectedTail;
-    entry.next = null;
-    if (protectedTail) protectedTail.next = entry;
-    else protectedHead = entry;
-    protectedTail = entry;
-    ++protectedEntries;
-    protectedBytes += entry.payloadBytes;
-  }
-
-  function touch(entry) {
-    if (!segmented) {
-      if (entry === lruTail) return;
-      if (entry.prev) entry.prev.next = entry.next;
-      else lruHead = entry.next;
-      if (entry.next) entry.next.prev = entry.prev;
-      entry.prev = lruTail;
-      entry.next = null;
-      if (lruTail) lruTail.next = entry;
-      else lruHead = entry;
-      lruTail = entry;
-      return;
-    }
-    if (entry.protected) {
-      if (entry === protectedTail) return;
-      unlink(entry);
-      appendProtected(entry);
-      return;
-    }
-    if (entry.payloadBytes > protectedMaxBytes) {
-      if (entry !== lruTail) {
-        unlink(entry);
-        appendProbation(entry);
-      }
-      return;
-    }
-    // Only a fully validated hit promotes an entry. Demote the oldest
-    // protected entries until both protected budgets are satisfied.
-    unlink(entry);
-    appendProtected(entry);
-    ++segmentPromotions;
-    while (protectedEntries > protectedMaxEntries || protectedBytes > protectedMaxBytes) {
-      const demoted = protectedHead;
-      unlink(demoted);
-      appendProbation(demoted);
-      ++segmentDemotions;
-    }
   }
 
   function removeEntry(key) {
     const entry = entries.get(key);
     if (!entry) return;
     entries.delete(key);
-    unlink(entry);
+    if (entry.prev) entry.prev.next = entry.next;
+    else lruHead = entry.next;
+    if (entry.next) entry.next.prev = entry.prev;
+    else lruTail = entry.prev;
+    entry.prev = null;
+    entry.next = null;
     payloadBytes -= entry.payloadBytes;
     if (entry.kind === 'two-page') --twoPageEntryCount;
     if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
 
   function evictOldest() {
-    // Prefer cold entries; protected entries are a last resort.
-    const victim = lruHead ?? protectedHead;
-    if (!victim) return false;
-    if (segmented) {
-      if (victim.protected) ++protectedEvictions;
-      else ++probationEvictions;
-    }
-    removeEntry(victim.key);
+    if (!lruHead) return false;
+    removeEntry(lruHead.key);
     ++capacityEvictions;
     return true;
   }
@@ -435,11 +345,13 @@ export function createLinkedMemo(imports, getMemory, {
       } : {}),
       ...(kind === 'branch-hint' ? {requestedPage} : {}),
       payloadBytes: payload,
-      prev: null,
+      prev: lruTail,
       next: null,
     };
     entries.set(key, entry);
-    appendProbation(entry);
+    if (lruTail) lruTail.next = entry;
+    else lruHead = entry;
+    lruTail = entry;
     payloadBytes += payload;
     if (kind === 'two-page') ++twoPageEntryCount;
     if (kind === 'branch-hint') ++branchHintEntryCount;
@@ -605,17 +517,6 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
-    get segmentedEnabled() { return segmented; },
-    get probationEntries() { return probationEntries; },
-    get probationBytes() { return probationBytes; },
-    get protectedEntries() { return protectedEntries; },
-    get protectedBytes() { return protectedBytes; },
-    get protectedMaxEntries() { return protectedMaxEntries; },
-    get protectedMaxBytes() { return protectedMaxBytes; },
-    get segmentPromotions() { return segmentPromotions; },
-    get segmentDemotions() { return segmentDemotions; },
-    get probationEvictions() { return probationEvictions; },
-    get protectedEvictions() { return protectedEvictions; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
@@ -623,13 +524,7 @@ export function createLinkedMemo(imports, getMemory, {
       entries.clear();
       lruHead = null;
       lruTail = null;
-      protectedHead = null;
-      protectedTail = null;
       payloadBytes = 0;
-      probationEntries = 0;
-      probationBytes = 0;
-      protectedEntries = 0;
-      protectedBytes = 0;
       twoPageEntryCount = 0;
       branchHintEntryCount = 0;
     },
