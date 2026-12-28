@@ -283,7 +283,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const cutoff = Number(process.env.WAFEX_PRERA_CUTOFF);
   assert(Number.isInteger(cutoff) && cutoff >= 0);
   const recent = [];
-  let seen = 0;
+  let seen = 0, hitDiff = null;
   if (!cutoff) e.WafexPreRAColdControl(1, 0n);
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
@@ -358,6 +358,26 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
           if (seen === cutoff) e.WafexPreRAColdControl(1, 0n);
           const block = result?.block;
           const n = Number(e.WafexGetLastDecodedBytes());
+          // This is the Nth accepted Pre-RA export, not the Nth compile.
+          // Replaying on this instance would change its frontend session and
+          // re-enter the synchronous compiler. Capture callbacks only.
+          if (status === 3) {
+            try {
+              hitDiff = {
+                hit:seen, status, pc:'0x' + address.toString(16), count:limit,
+                inputBytes:snapshot.byteLength, memoryPages,
+                prefixHex:Array.from(snapshot.subarray(0, 48), b => b.toString(16).padStart(2, '0')).join(''),
+                lastDecodedBytes:n, decoded:result?.telemetry?.decoded ?? null,
+                callbacks:{request:received, result:!!result, decline:!!coldDecline,
+                  markers:markerCountTotal, markerCalls:markerCallbacks, operations:operations.size},
+                replayed:false,
+              };
+              // Explicit CI cutoff only. Emit before the original status
+              // assertion throws; never log any other request's input here.
+              if (typeof process !== 'undefined' && process.stderr?.write)
+                process.stderr.write('WAFEX_PRERA_HITDIFF ' + JSON.stringify(hitDiff) + '\n');
+            } catch {} // Diagnostic failure must not change compiler behavior.
+          }
           recent.push({seen,status,n,term:block?.[32],insns:result?.telemetry?.decoded,
             ops:block ? Array.from({length:Math.min(32,Math.max(0,(block.length-40)/16))}, (_,i)=>block[40+i*16]):[],
             prefix:Array.from(snapshot.subarray(0,Math.min(12,n)),b=>b.toString(16).padStart(2,'0')).join('')});
@@ -455,7 +475,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       }
     },
     getPreRAColdStats() {
-      return {...readPreRAColdStats(), cutoff, seen, recent};
+      return {...readPreRAColdStats(), cutoff, seen, recent,
+        hitDiff:hitDiff ? {...hitDiff, callbacks:{...hitDiff.callbacks}} : null};
     },
     close() {
       assert(!busy);
