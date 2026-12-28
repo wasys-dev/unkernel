@@ -29,6 +29,29 @@
 //
 // wasm64 tables are i64-indexed: every table.get/table.set takes BigInt.
 
+const MAX_MODULE_REUSE_ENTRIES = 4096;
+const MAX_MODULE_REUSE_BYTES = 16 * 1024 * 1024;
+
+function moduleBytesHash(bytes) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; ++i)
+    hash = Math.imul(hash ^ bytes[i], 0x01000193) >>> 0;
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x7feb352d) >>> 0;
+  hash ^= hash >>> 15;
+  hash = Math.imul(hash, 0x846ca68b) >>> 0;
+  hash ^= hash >>> 16;
+  return hash >>> 0;
+}
+
+function moduleBytesEqual(left, right) {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let i = 0; i < left.byteLength; ++i) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 // One-call adoption factory for the official CPU backend (C2) and ELF
 // runners (Z3): builds the verified table64 multi-slot binder from a kernel
 // instance without duplicating any BigInt/index handling. `kernel` is a
@@ -45,9 +68,11 @@
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false} = {}) {
+  fastInstantiate = true, validateImports = false, reuseModules = false} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
+  if (typeof reuseModules !== 'boolean')
+    throw new TypeError('reuseModules must be a boolean when provided');
   const resolveExports = () => {
     const k = typeof kernel === 'function' ? kernel() : kernel;
     if (!k) return null;
@@ -79,7 +104,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports});
+                           fastInstantiate, validateImports, reuseModules});
     host.collected = collected;
     return host;
   };
@@ -90,8 +115,13 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
               kw_host_jit_free: delegate('kw_host_jit_free')},
     // A VM that never installed a block has no host slots to release.
     assertShutdown: () => host?.assertShutdown(),
+    close: () => host?.close(),
     getHost: build,
     collect: () => build().collected,
+    stats: () => host?.stats() ?? {
+      installs:0, releases:0, rejects:0, freeRejects:0, freeIdempotent:0,
+      ...(reuseModules ? {moduleReuse:{hits:0, misses:0, evictions:0, bytes:0, entries:0}} : {}),
+    },
   };
 }
 
@@ -162,7 +192,7 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false}) {
+  fastInstantiate = true, validateImports = false, reuseModules = false}) {
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -175,6 +205,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     throw new TypeError('createSlotHost requires the guest WebAssembly.Memory');
   if (typeof instantiateMemoryBlock !== 'function')
     throw new TypeError('createSlotHost requires wafex instantiateMemoryBlock');
+  if (typeof reuseModules !== 'boolean')
+    throw new TypeError('reuseModules must be a boolean when provided');
   if (!Array.isArray(slotFns) || slotFns.length === 0 || !slotFns.every(fn => typeof fn === 'bigint' || Number.isSafeInteger(fn) && fn >= 0))
     throw new TypeError('createSlotHost requires the pool table indices from kwfex_slot_table_fn');
   // Block import limits are validated by WebAssembly instantiation itself.
@@ -268,6 +300,107 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
 
   const errors = [];
   let installs = 0, releases = 0, rejects = 0, freeRejects = 0, freeIdempotent = 0;
+  const moduleReuse = reuseModules ? {
+    stats: {hits:0, misses:0, evictions:0, bytes:0, entries:0},
+    buckets: new Map(),
+    lru: new Map(),
+  } : null;
+
+  function findReusableModule(bytes) {
+    const stats = moduleReuse.stats;
+    if (bytes.byteLength > MAX_MODULE_REUSE_BYTES) {
+      ++stats.misses;
+      return {module:null, bytes:null, hash:null};
+    }
+
+    let ownedBytes;
+    try {
+      ownedBytes = new Uint8Array(bytes.byteLength);
+      ownedBytes.set(bytes);
+    } catch {
+      ++stats.misses;
+      return {module:null, bytes:null, hash:null};
+    }
+    const hash = moduleBytesHash(ownedBytes);
+    const bucket = moduleReuse.buckets.get(hash);
+    if (bucket) {
+      for (const entry of bucket) {
+        if (!moduleBytesEqual(entry.bytes, ownedBytes)) continue;
+        ++stats.hits;
+        moduleReuse.lru.delete(entry);
+        moduleReuse.lru.set(entry, true);
+        return {module:entry.module, bytes:null, hash, hit:true};
+      }
+    }
+    ++stats.misses;
+    return {module:null, bytes:ownedBytes, hash, hit:false};
+  }
+
+  function evictOldestModule() {
+    const oldest = moduleReuse.lru.keys().next().value;
+    if (oldest === undefined) return false;
+    moduleReuse.lru.delete(oldest);
+    const bucket = moduleReuse.buckets.get(oldest.hash);
+    bucket?.delete(oldest);
+    if (bucket?.size === 0) moduleReuse.buckets.delete(oldest.hash);
+    --moduleReuse.stats.entries;
+    moduleReuse.stats.bytes -= oldest.bytes.byteLength;
+    ++moduleReuse.stats.evictions;
+    return true;
+  }
+
+  function rememberReusableModule(bytes, hash, module) {
+    if (!moduleReuse || !(bytes instanceof Uint8Array) ||
+        bytes.byteLength > MAX_MODULE_REUSE_BYTES) return;
+    const bucketBefore = moduleReuse.buckets.get(hash);
+    if (bucketBefore) {
+      for (const entry of bucketBefore) {
+        if (moduleBytesEqual(entry.bytes, bytes)) {
+          moduleReuse.lru.delete(entry);
+          moduleReuse.lru.set(entry, true);
+          return;
+        }
+      }
+    }
+
+    const entry = {hash, bytes, module};
+    while (moduleReuse.stats.entries >= MAX_MODULE_REUSE_ENTRIES ||
+           moduleReuse.stats.bytes + bytes.byteLength > MAX_MODULE_REUSE_BYTES) {
+      if (!evictOldestModule()) return;
+    }
+
+    // Evicting the last entry from this hash bucket may have removed it from
+    // the map above; reacquire the live bucket after the eviction loop.
+    let bucket = moduleReuse.buckets.get(hash);
+    const newBucket = !bucket;
+    if (!bucket) bucket = new Set();
+    try {
+      bucket.add(entry);
+      if (newBucket) moduleReuse.buckets.set(hash, bucket);
+      moduleReuse.lru.set(entry, true);
+    } catch {
+      bucket.delete(entry);
+      if (newBucket) moduleReuse.buckets.delete(hash);
+      moduleReuse.lru.delete(entry);
+      return;
+    }
+    ++moduleReuse.stats.entries;
+    moduleReuse.stats.bytes += bytes.byteLength;
+  }
+
+  function clearReusableModules() {
+    if (!moduleReuse) return;
+    moduleReuse.buckets.clear();
+    moduleReuse.lru.clear();
+    moduleReuse.stats.entries = 0;
+    moduleReuse.stats.bytes = 0;
+  }
+
+  function assertShutdown() {
+    if (live.size !== 0)
+      throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+    clearReusableModules();
+  }
 
   const trapOf = slot => {
     if (contiguous) {
@@ -311,7 +444,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       // Keep direct Uint8Array(buffer, ptr, len) view (measured faster than subarray in C2 W75).
       const bytes = new Uint8Array(memory.buffer, ptrIdx, lenIdx);
-      const compiled = new WebAssembly.Module(bytes);
+      const reuseLookup = moduleReuse ? findReusableModule(bytes) : null;
+      const compiled = reuseLookup?.module ??
+        new WebAssembly.Module(reuseLookup?.bytes ?? bytes);
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -334,6 +469,13 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         liveMap.set(slotIdx, {compiled, instance, trap});
       }
       ++installs;
+      if (reuseLookup && !reuseLookup.hit && reuseLookup.bytes) {
+        try {
+          rememberReusableModule(reuseLookup.bytes, reuseLookup.hash, compiled);
+        } catch {
+          // Cache allocation is an optimization failure, not a block failure.
+        }
+      }
       return 0;
     } catch (err) {
       // Rollback: the C manager restores the free list itself, so the table
@@ -403,11 +545,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent}),
-    // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
-    assertShutdown: () => {
-      if (live.size !== 0)
-        throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
-    },
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent,
+      ...(moduleReuse ? {moduleReuse: {...moduleReuse.stats}} : {})}),
+    // Zero residual instances and drop cached Modules on process/CPU shutdown.
+    assertShutdown,
+    close: assertShutdown,
   };
 }
