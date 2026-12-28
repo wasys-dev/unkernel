@@ -3,7 +3,7 @@ import {sameBytes} from './same-bytes.mjs';
 
 const SLOT_COUNT = 4096;
 const MAX_STORAGE_BYTES = 8 * 1024 * 1024;
-const EXPANDED_SLOT_COUNT = 16 * 1024;
+const EXPANDED_SLOT_COUNT = 32 * 1024;
 const EXPANDED_MAX_STORAGE_BYTES = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES = 4096;
 const MAX_CIR_BYTES = 16 * 1024;
