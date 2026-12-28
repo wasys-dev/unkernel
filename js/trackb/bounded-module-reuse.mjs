@@ -6,16 +6,6 @@ import {sameBytes} from './same-bytes.mjs';
 const HARD_MAX_ENTRIES = 2048;
 const HARD_MAX_BYTES = 8 * 1024 * 1024;
 const HARD_MAX_SINGLE_BYTES = 64 * 1024;
-const HINT_BITS = 8;
-
-// A hint only nominates a live entry for full comparison. Sampling the
-// body and tail avoids grouping all equal-size modules by their Wasm header.
-function hintIndex(words, length) {
-  const n = length >>> 2;
-  if (n < 4) return length;
-  const key = length ^ words[n >>> 1] ^ words[n - 3] ^ words[n - 1];
-  return Math.imul(key, 0x9e3779b1) >>> (32 - HINT_BITS);
-}
 
 // Keys never leave this cache. Native byte order is fine, and a bucket
 // match always requires an exact comparison, including the final 0–3 bytes.
@@ -61,7 +51,6 @@ export function createBoundedModuleReuse({
     throw new RangeError('maxSingleBytes cannot exceed maxBytes');
 
   const buckets = new Map();
-  const hints = new Array(1 << HINT_BITS).fill(null);
   let oldest = null;
   let newest = null;
   // Snapshot shared or unaligned input once. Scratch stays local to this
@@ -94,6 +83,9 @@ export function createBoundedModuleReuse({
   };
 
   function touch(entry) {
+    // Predict the next lookup in repeating streams without retaining an
+    // evicted successor or relying on the validity of a guest code address.
+    if (newest) newest.successor = entry.hash;
     if (newest === entry) return;
     if (entry.next) {
       entry.next.prev = entry.prev;
@@ -124,9 +116,12 @@ export function createBoundedModuleReuse({
       ++stats.misses;
       return {cacheable: false, bytes: null};
     }
-    const index = hintIndex(words, length);
-    const hint = hints[index];
-    if (hint && hint.bytes.length === length) {
+    // The prediction only avoids hashing. Check all bytes against a live
+    // module before reuse, including when the predicted hash collides.
+    const predicted = newest?.successor;
+    const candidates = newest && buckets.get(predicted);
+    if (candidates) for (const hint of candidates) {
+      if (hint.bytes.length !== length) continue;
       ++stats.fullComparisons;
       stats.comparisonBytes += length;
       if (matches(hint, words, scratch, length)) {
@@ -137,14 +132,12 @@ export function createBoundedModuleReuse({
       }
     }
     const hash = bucketKey(words, scratch, length);
-    const bucket = buckets.get(hash);
+    const bucket = hash === predicted ? null : buckets.get(hash);
     if (bucket) for (const entry of bucket) {
-      if (entry === hint) continue;
       ++stats.fullComparisons;
       stats.comparisonBytes += length;
       if (!matches(entry, words, scratch, length)) continue;
       ++stats.hits;
-      hints[index] = entry;
       touch(entry);
       return {module: entry.module, cacheable: false, bytes: null};
     }
@@ -170,7 +163,6 @@ export function createBoundedModuleReuse({
     oldest = entry.next;
     if (oldest) oldest.prev = null;
     else newest = null;
-    if (hints[entry.index] === entry) hints[entry.index] = null;
     const bucket = buckets.get(entry.hash);
     bucket?.delete(entry);
     if (bucket?.size === 0) buckets.delete(entry.hash);
@@ -200,11 +192,9 @@ export function createBoundedModuleReuse({
     bucket = buckets.get(hash);
     if (!bucket) buckets.set(hash, bucket = new Set());
     const stored = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2);
-    const index = hintIndex(stored, bytes.length);
-    const entry = {hash, bytes, module, words: stored, index, prev:null, next:null};
+    const entry = {hash, bytes, module, words: stored, successor: hash, prev:null, next:null};
     bucket.add(entry);
     touch(entry);
-    hints[index] = entry;
     ++stats.entries;
     stats.bytes += bytes.byteLength;
     stats.peakEntries = Math.max(stats.peakEntries, stats.entries);
@@ -218,7 +208,6 @@ export function createBoundedModuleReuse({
     ++stats.clears;
     buckets.clear();
     oldest = newest = null;
-    hints.fill(null);
     scratch.fill(0);
     stats.entries = 0;
     stats.bytes = 0;

@@ -135,12 +135,12 @@ test('shared input, intervening lookups and every tail length preserve exact mis
   assert.equal(cache.lookup(core).module, undefined);
 });
 
-test('colliding hints still compare every byte, refresh the LRU and expire on eviction', () => {
+test('successor hints compare every byte, refresh the LRU and expire on eviction', () => {
   const cache = createBoundedModuleReuse({maxEntries: 3});
   const values = [1, 2, 3, 4].map(value => {
     const bytes = new Uint8Array(core.length + 68);
     bytes.set(core);
-    bytes.set([0, 66, 0, value], core.length); // Only an unsampled custom-section byte changes.
+    bytes.set([0, 66, 0, value], core.length); // Only one custom-section byte changes.
     return bytes;
   });
   const modules = values.map(v => new WebAssembly.Module(v));
@@ -153,6 +153,9 @@ test('colliding hints still compare every byte, refresh the LRU and expire on ev
   assert.equal(cache.lookup(values[1]).module, modules[1]);
   assert.equal(cache.snapshot().hintHits, 1);
   assert.equal(cache.lookup(values[0]).module, modules[0]);
+  // Train and replay a cycle of modules with identical length and tail.
+  for (const i of [2, 1, 0, 2, 1, 0]) assert.equal(cache.lookup(values[i]).module, modules[i]);
+  assert.equal(cache.snapshot().hintHits, 6);
   admit(3);
   assert.equal(cache.lookup(values[2]).module, undefined);
   assert.equal(cache.lookup(values[1]).module, modules[1]);
