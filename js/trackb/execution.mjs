@@ -55,7 +55,8 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     snapshot() {
       return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? {...linked.snapshot} : null,
-        cold:hybrid ? bridge.snapshot() : null};
+        cold:hybrid ? bridge.snapshot() : null,
+        coldMemo:memo?.snapshot() ?? null};
     },
   };
 }

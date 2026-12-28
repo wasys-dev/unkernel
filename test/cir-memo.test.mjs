@@ -113,6 +113,9 @@ assert.equal(invalidMemo.snapshot().entries, 0);
 const snapshot = memo.snapshot();
 assert.equal(snapshot.slotCount, 4096);
 assert.equal(snapshot.storageLimitBytes, 8 * 1024 * 1024);
+assert.equal(snapshot.samePcByteChanges, 1);
+assert.equal(snapshot.parameterMismatches, 2);
+assert.equal(snapshot.capacityEvictions, 0);
 assert(snapshot.hits >= 4);
 assert(snapshot.misses >= 5);
 assert(snapshot.storageBytes <= snapshot.storageLimitBytes);
@@ -136,6 +139,20 @@ assert.equal(expandedSnapshot.evictions, 0);
 assert(expandedMemo.lookup(0x500000n, sourceBytes(0), limit, pages),
   'the oldest expanded entry remains available');
 
+const capacityMemo = createCirMemo();
+for (let i = 0; i < 4097; ++i) {
+  const capacityPc = 0x600000n + BigInt(i * 16);
+  const capacityBytes = sourceBytes(i & 0xff);
+  assert.equal(capacityMemo.lookup(capacityPc, capacityBytes, limit, pages), null);
+  assert(remember(capacityMemo, capacityPc, capacityBytes, limit, pages));
+}
+const capacitySnapshot = capacityMemo.snapshot();
+assert.equal(capacitySnapshot.entries, 4096);
+assert.equal(capacitySnapshot.evictions, 1);
+assert.equal(capacitySnapshot.capacityEvictions, 1);
+assert.equal(capacityMemo.lookup(0x600000n, sourceBytes(0), limit, pages), null,
+  'the capacity eviction removed the oldest entry');
+
 console.log(JSON.stringify({result:'CIR_MEMO_MOCK_OK', snapshot,
   replacement:replacementMemo.snapshot(), stale:earlyMemo.snapshot(),
-  expanded:expandedSnapshot}));
+  expanded:expandedSnapshot, capacity:capacitySnapshot}));

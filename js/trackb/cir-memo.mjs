@@ -73,11 +73,6 @@ function validateCir3(cir, pc, inputLength, limit, consumedBytes, decoded) {
   return null;
 }
 
-function sameKey(entry, pc, bytes, limit, pages) {
-  return entry.pc === pc && entry.limit === limit && entry.pages === pages &&
-    entry.input.byteLength === bytes.byteLength && sameBytes(entry.input, bytes);
-}
-
 function samePending(pending, pc, bytes, limit, pages) {
   return pending && pending.pc === pc && pending.limit === limit && pending.pages === pages &&
     pending.input.byteLength === bytes.byteLength && sameBytes(pending.input, bytes);
@@ -112,6 +107,9 @@ export function createCirMemo({expanded = false} = {}) {
     collisions:0,
     replacements:0,
     evictions:0,
+    capacityEvictions:0,
+    samePcByteChanges:0,
+    parameterMismatches:0,
     entries:0,
     storageBytes:0,
     rejectionReasons:Object.create(null),
@@ -133,7 +131,10 @@ export function createCirMemo({expanded = false} = {}) {
     entries.delete(pc);
     metrics.entries--;
     metrics.storageBytes -= entry.payloadBytes;
-    if (eviction) metrics.evictions++;
+    if (eviction) {
+      metrics.evictions++;
+      metrics.capacityEvictions++;
+    }
     return true;
   }
 
@@ -152,7 +153,9 @@ export function createCirMemo({expanded = false} = {}) {
     return true;
   }
 
-  function lookup(pc, bytes, limit, pages) {
+  // Both lookup APIs use the same exact key check and miss capture. A miss
+  // snapshots bytes before compilation; a hit leaves the caller's buffers alone.
+  function findLookupEntry(pc, bytes, limit, pages) {
     metrics.lookups++;
     pending = null;
     const key = normalizeKey(pc, bytes, limit, pages);
@@ -163,14 +166,16 @@ export function createCirMemo({expanded = false} = {}) {
     }
 
     const entry = entries.get(key.pc);
-    if (entry && sameKey(entry, key.pc, key.bytes, key.limit, key.pages)) {
-      const result = copyResult(entry);
-      if (!result) {
-        metrics.misses++;
-        return reject('lookup_copy_failed');
+    if (entry) {
+      const inputMatches = entry.input.byteLength === key.bytes.byteLength &&
+        sameBytes(entry.input, key.bytes);
+      if (!inputMatches) {
+        metrics.samePcByteChanges++;
+      } else if (entry.limit !== key.limit || entry.pages !== key.pages) {
+        metrics.parameterMismatches++;
       }
-      metrics.hits++;
-      return result;
+      if (inputMatches && entry.limit === key.limit && entry.pages === key.pages)
+        return {entry, key};
     }
 
     metrics.misses++;
@@ -184,7 +189,51 @@ export function createCirMemo({expanded = false} = {}) {
     } catch {
       reject('lookup_copy_failed');
     }
-    return null;
+    return {entry:null, key};
+  }
+
+  function lookup(pc, bytes, limit, pages) {
+    const found = findLookupEntry(pc, bytes, limit, pages);
+    if (!found?.entry) return null;
+    const result = copyResult(found.entry);
+    if (!result) {
+      metrics.misses++;
+      return reject('lookup_copy_failed');
+    }
+    metrics.hits++;
+    return result;
+  }
+
+  // Trusted synchronous consumers can return their final staging view. The
+  // callback sees metadata only; cached CIR bytes are never exposed as a view.
+  function lookupCopyInto(pc, bytes, limit, pages, prepareDestination) {
+    if (typeof prepareDestination !== 'function') throw new TypeError('prepare callback is required');
+    const found = findLookupEntry(pc, bytes, limit, pages);
+    if (!found?.entry) return null;
+    metrics.hits++;
+    const {entry, key} = found;
+    const invalidReason = validateCir3(entry.cir, entry.pc, entry.input.byteLength,
+      entry.limit, entry.consumedBytes, entry.decoded);
+    const metadata = {
+      byteLength:entry.cir.byteLength,
+      consumedBytes:entry.consumedBytes,
+      decoded:entry.decoded,
+      valid:invalidReason === null,
+      invalidReason,
+      directCopied:false,
+    };
+    const destination = prepareDestination(metadata);
+    if (destination && typeof destination.then === 'function')
+      throw new TypeError('prepare callback must be synchronous');
+    if (invalidReason === null && destination instanceof Uint8Array &&
+        hasValidViewBounds(destination) && destination.byteLength >= entry.cir.byteLength &&
+        destination.buffer !== key.bytes.buffer && destination.buffer !== entry.cir.buffer) {
+      try {
+        Uint8Array.prototype.set.call(destination, entry.cir);
+        metadata.directCopied = true;
+      } catch {}
+    }
+    return metadata;
   }
 
   function remember(pc, bytes, limit, pages, artifact) {
@@ -263,9 +312,12 @@ export function createCirMemo({expanded = false} = {}) {
       collisions:metrics.collisions,
       replacements:metrics.replacements,
       evictions:metrics.evictions,
+      capacityEvictions:metrics.capacityEvictions,
+      samePcByteChanges:metrics.samePcByteChanges,
+      parameterMismatches:metrics.parameterMismatches,
       rejectionReasons:Object.fromEntries(Object.entries(metrics.rejectionReasons).sort()),
     };
   }
 
-  return {lookup, remember, snapshot};
+  return {lookup, lookupCopyInto, remember, snapshot};
 }

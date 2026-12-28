@@ -49,6 +49,18 @@ function isValidCir3(bytes, pc) {
   return view.getUint32(4, true) === bytes.byteLength && view.getBigUint64(8, true) === pc;
 }
 
+function validateCirCandidate({cir, byteLength = cir?.byteLength, consumedBytes, decoded, valid = true},
+                              pc, inputLength, remaining, limit, capacity, stageAvailable) {
+  if (!valid || (cir && !isValidCir3(cir, pc)) || !Number.isSafeInteger(byteLength) || byteLength <= 0)
+    return 'invalid_cir3';
+  if (!Number.isSafeInteger(consumedBytes) || consumedBytes <= 0 ||
+      consumedBytes > inputLength || consumedBytes > remaining) return 'invalid_source_length';
+  if (!Number.isSafeInteger(decoded) || decoded <= 0 || decoded > limit) return 'invalid_decoded_count';
+  if (byteLength > capacity) return 'cir_too_large';
+  if (!stageAvailable) return 'stage_missing';
+  return null;
+}
+
 function compileJit(compile, memory, pc, bytes, limit, pages,
                     countPtr, output, capacity, alreadyCompiled) {
   const compiled = alreadyCompiled ?? compile('jit', pc, bytes, limit, pages, {
@@ -223,12 +235,36 @@ export function createColdBridge({compiler, memory, kernelExports,
       }
 
       metrics.attempts++;
-      const cached = memo?.lookup(pc, bytes, limit, pages);
+      let cached;
+      if (typeof memo?.lookupCopyInto === 'function') {
+        cached = memo.lookupCopyInto(pc, bytes, limit, pages, entry => {
+          const invalidReason = validateCirCandidate({
+            byteLength:entry.byteLength,
+            consumedBytes:entry.consumedBytes,
+            decoded:entry.decoded,
+            valid:entry.valid,
+          }, pc, bytes.byteLength, remaining, limit, u32(capacity),
+          typeof exps?.kwfex_abi10_cir_stage_draft === 'function');
+          if (invalidReason) {
+            entry.invalidReason = invalidReason;
+            return null;
+          }
+          return new Uint8Array(linearMemory.buffer, u32(output), entry.byteLength);
+        });
+        if (cached && !cached.directCopied && !cached.invalidReason)
+          cached.invalidReason = 'memo_copy_failed';
+        if (cached?.invalidReason) {
+          addCount(metrics.failureReasons, cached.invalidReason);
+          return fallback(cached.invalidReason);
+        }
+      } else {
+        cached = memo?.lookup(pc, bytes, limit, pages);
+      }
       // A remembered decline is only a JIT policy hint. The linked compiler
       // still receives the live page and performs its normal validation.
       if (!cached && probe && linkedFallback && declineMemo?.lookup(pc, bytes, limit, pages))
         return fallback('remembered_decline');
-      const compiled = cached ? {coldIR:cached.cir} : compile('cold', pc, bytes, limit, pages, {
+      const compiled = cached ? {coldIR:cached.directCopied ? null : cached.cir} : compile('cold', pc, bytes, limit, pages, {
         tailChaining:false,
         multiblock:false,
         hoistFastMem:false,
@@ -254,22 +290,22 @@ export function createColdBridge({compiler, memory, kernelExports,
         addCount(metrics.failureReasons, 'need_page');
         return linkedFallback ? fallback('need_page') : -1;
       }
-      if (!compiled.coldIR) {
+      if (!cached?.directCopied && !compiled.coldIR) {
         addCount(metrics.failureReasons, 'no_cold_ir');
         return fallback('no_cold_ir', compiled);
       }
 
       const consumedBytes = cached?.consumedBytes ?? Number(compiler.getLastDecodedBytes?.() ?? 0);
-      const cir = compiled.coldIR;
+      const cir = cached?.directCopied ? null : compiled.coldIR;
       const decoded = cached?.decoded ?? Number(compiled.telemetry?.decoded ?? 0);
-      const cirCapacity = u32(capacity);
-      let invalidReason;
-      if (!isValidCir3(cir, pc)) invalidReason = 'invalid_cir3';
-      else if (!Number.isSafeInteger(consumedBytes) || consumedBytes <= 0 ||
-          consumedBytes > bytes.byteLength || consumedBytes > remaining) invalidReason = 'invalid_source_length';
-      else if (decoded <= 0 || decoded > limit) invalidReason = 'invalid_decoded_count';
-      else if (cir.byteLength > cirCapacity) invalidReason = 'cir_too_large';
-      else if (typeof exps?.kwfex_abi10_cir_stage_draft !== 'function') invalidReason = 'stage_missing';
+      const cirLength = cached?.directCopied ? cached.byteLength : cir.byteLength;
+      const invalidReason = cached?.directCopied ? null : validateCirCandidate({
+        cir,
+        byteLength:cirLength,
+        consumedBytes,
+        decoded,
+      }, pc, bytes.byteLength, remaining, limit, u32(capacity),
+      typeof exps?.kwfex_abi10_cir_stage_draft === 'function');
       if (invalidReason) {
         addCount(metrics.failureReasons, invalidReason);
         return fallback(invalidReason);
@@ -277,11 +313,12 @@ export function createColdBridge({compiler, memory, kernelExports,
 
       // The output buffer is a short-lived staging area in the kernel's own
       // memory. StageDraft copies it synchronously before this callback returns.
-      new Uint8Array(linearMemory.buffer, u32(output), cir.byteLength).set(cir);
+      if (!cached?.directCopied)
+        new Uint8Array(linearMemory.buffer, u32(output), cirLength).set(cir);
       let staged;
       try {
         staged = Number(exps.kwfex_abi10_cir_stage_draft(
-          pc, consumedBytes, BigInt(u32(output)), cir.byteLength));
+          pc, consumedBytes, BigInt(u32(output)), cirLength));
       } catch (error) {
         addCount(metrics.failureReasons, 'stage_throw');
         throw error;
@@ -289,7 +326,7 @@ export function createColdBridge({compiler, memory, kernelExports,
       if (staged === 1) {
         if (memo && !cached) memo.remember(pc, bytes, limit, pages, {cir, consumedBytes, decoded});
         metrics.hits++;
-        metrics.stagedBytes += cir.byteLength;
+        metrics.stagedBytes += cirLength;
         return -5;
       }
 
