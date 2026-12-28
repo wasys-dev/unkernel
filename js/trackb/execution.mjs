@@ -63,6 +63,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
       return {mode, calls, preRA:compiler.getPreRAColdStats?.() ?? null,
+        pairing:compiler.getColdPairingStats?.() ?? null,
         stats:readCirExecStats(kernelExports(), memory()),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,

@@ -52,6 +52,46 @@ function configurePreRACi(exports) {
   return readStats;
 }
 
+// CI-only diagnostics. No input bytes or addresses are included in snapshots.
+const PAIRING_FIELDS = Object.freeze([
+  'pc', 'inputLength', 'bytes', 'limit', 'memoryPages', 'multiblock', 'tailChaining',
+  'hoistFastMem', 'inlineTlb', 'mem32Table32', 'elideStraightlineBudgetCheck',
+  'compat32', 'branchPage', 'coldReadOnly', 'twoPage', 'twoPageBase',
+]);
+
+function createPairingCounts() {
+  return {
+    coldDeclines:0, pairs:0, allEqual:0, interrupted:0, uncaptured:0, uncomparable:0,
+    fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {same:0, different:0}])),
+  };
+}
+
+function privatePairInput(input) {
+  return input.byteLength <= 4096 &&
+    !(typeof SharedArrayBuffer !== 'undefined' && input.buffer instanceof SharedArrayBuffer);
+}
+
+function equalPairBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i=0; i<a.length; ++i) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function comparePairing(previous, current, input, counts) {
+  if (!privatePairInput(input)) {
+    counts.uncomparable++;
+    return;
+  }
+  counts.pairs++;
+  let allEqual = true;
+  for (const name of PAIRING_FIELDS) {
+    const same = name === 'bytes' ? equalPairBytes(previous.bytes, input) : previous[name] === current[name];
+    counts.fields[name][same ? 'same' : 'different']++;
+    if (!same) allEqual = false;
+  }
+  if (allEqual) counts.allEqual++;
+}
+
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
 // memory-indirect CALL or MOVS).
@@ -114,6 +154,10 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   assert(typeof checkBlockValid === 'boolean');
   assert(!generalExternal || memoryProvider==='external', 'general externalProfile requires external memoryProvider');
   assert(!hasMemory || dispatch);
+  // Read once at construction; ordinary runs do no pairing or byte copies.
+  const pairingEnabled = typeof process !== 'undefined' && process.env?.WAFEX_CI_COLD_PAIRING === '1';
+  const pairingCounts = pairingEnabled ? createPairingCounts() : null;
+  let pairingPending = null, pairingPageBase = null;
   let markers, markerCountTotal=0, markerCallbacks=0, markerBatchExpected=false, markerBatchReceived=false,
     accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
@@ -287,6 +331,9 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
       multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
+      // A decline may pair with only the immediately following compile request.
+      let previousPair = pairingEnabled ? pairingPending : null;
+      if (pairingEnabled) pairingPending = null;
       assert(!closed && !busy);
       assert(typeof coldProbe === 'boolean');
       assert(typeof coldReadOnly === 'boolean');
@@ -327,6 +374,21 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         (snapshot.length<=remaining || (dispatch && limit===1 && snapshot.length<=15)));
       assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 256);
       assert(Number.isSafeInteger(memoryPages) && memoryPages > 0 && memoryPages <= 262144);
+      let pairingCurrent = null;
+      if (pairingEnabled && (previousPair || (coldTrial && coldProbe))) {
+        pairingCurrent = {
+          pc:address, inputLength:snapshot.byteLength, limit, memoryPages,
+          multiblock:callMultiblock, tailChaining, hoistFastMem:callHoist, inlineTlb:callInlineTlb,
+          mem32Table32:callMem32, elideStraightlineBudgetCheck:callElideBudget, compat32:callCompat32,
+          branchPage:callBranchPage, coldReadOnly, twoPage:pairingPageBase !== null,
+          twoPageBase:pairingPageBase,
+        };
+        if (previousPair) {
+          if (coldTrial) pairingCounts.interrupted++;
+          else comparePairing(previousPair, pairingCurrent, snapshot, pairingCounts);
+          previousPair = null; // Release the old copy before a new decline can be retained.
+        }
+      }
       pc=address; input=snapshot; count=limit; pages=memoryPages; wantTailChain=tailChaining;
       wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=callBranchPage;
       operations.clear();
@@ -347,6 +409,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         const status=coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
           ? e.WafexCompileSnapshot(0x4d430001)
           : e.WafexCompileSnapshot();
+        // The compiler consumes staged page 2 on a completed request.
+        if (pairingEnabled) pairingPageBase = null;
         if (status===0 || status===4 || (coldTrial && status===6) || (coldProbe && status===7)) inWasm = false;
         if (status===0 && markerBatchExpected)
           assert(markerBatchReceived && markerCallbacks===1,
@@ -361,6 +425,16 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         }
         if (coldProbe && status===7) {
           assert(!result, 'declined cold probe unexpectedly returned a Wasm module');
+          if (pairingEnabled) {
+            pairingCounts.coldDeclines++;
+            if (pairingCurrent && privatePairInput(snapshot)) {
+              // Retain one owned copy only. Shared inputs cannot be compared reliably.
+              pairingCurrent.bytes = new Uint8Array(snapshot);
+              pairingPending = pairingCurrent;
+            } else {
+              pairingCounts.uncaptured++;
+            }
+          }
           return {coldDeclined:true,
             rejectReason:coldDecline?.rejectReason ?? 'unknown',
             rejectOpName:coldDecline?.rejectOpName ?? ''};
@@ -441,10 +515,24 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     getPreRAColdStats() {
       return readPreRAColdStats();
     },
+    getColdPairingStats() {
+      if (!pairingEnabled) return null;
+      return {
+        coldDeclines:pairingCounts.coldDeclines, pairs:pairingCounts.pairs,
+        allEqual:pairingCounts.allEqual, interrupted:pairingCounts.interrupted,
+        uncaptured:pairingCounts.uncaptured, uncomparable:pairingCounts.uncomparable,
+        pending:pairingPending === null ? 0 : 1,
+        fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {...pairingCounts.fields[name]}])),
+      };
+    },
     close() {
       assert(!busy);
       if (!closed) {
         closed=true;
+        if (pairingEnabled) {
+          pairingPending = null;
+          pairingPageBase = null;
+        }
         e.WafexCloseCompiler();
       }
     },
@@ -459,6 +547,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       const ptr = Number(e.WafexBranchPageControl(1, pageBase, pageBytes.length));
       assert(ptr > 0, 'WafexBranchPageControl(stage) rejected page2');
       bytes(ptr, pageBytes.length).set(pageBytes);
+      if (pairingEnabled) pairingPageBase = pageBase;
     },
     getUsedBranchPage() {
       if (closed || typeof e.WafexBranchPageControl !== 'function') return 0n;
@@ -471,6 +560,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     },
     clearBranchPage() {
       if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
+      if (pairingEnabled) pairingPageBase = null;
     }
   };
   if (warmup) {
