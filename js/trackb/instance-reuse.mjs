@@ -195,7 +195,8 @@ export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
   const verdicts = new WeakMap();
   const stats = {
     enabled: true, maxEntries, entries: 0, peakEntries: 0, hits: 0, misses: 0,
-    evictions: 0, skippedUnsafe: 0, mutablePrivateGlobals: 0,
+    evictions: 0, auditedSafe: 0, skippedUnsafe: 0, mutablePrivateGlobals: 0,
+    mutablePrivateGlobalCount: 0, mutableImportedGlobalCount: 0,
     statefulImports: 0, privateTableOrMemory: 0, initializerOrPrivateSegment: 0,
     memoryImportNotShared: 0, malformedOrUnsupported: 0, clears: 0, clearedEntries: 0,
   };
@@ -205,8 +206,11 @@ export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
     if (!state) {
       state = inspectInstanceReuse(bytes, module, sharedMemory);
       verdicts.set(module, state);
-      if (!state.safe) {
+      if (state.safe) ++stats.auditedSafe;
+      else {
         ++stats.skippedUnsafe;
+        stats.mutablePrivateGlobalCount += state.mutableGlobals;
+        stats.mutableImportedGlobalCount += state.importedMutableGlobals;
         const key = state.reason === 'mutable-private-global' ? 'mutablePrivateGlobals'
           : state.reason === 'stateful-import' ? 'statefulImports'
           : state.reason === 'private-table-or-memory' ? 'privateTableOrMemory'
