@@ -29,6 +29,8 @@ export interface WafexRuntime {
 	kernel: WebAssembly.Module;
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
+	/** Optional per-VM module diagnostics or reuse after a repeated installation. */
+	moduleReuse?: "observe" | "repeat";
 }
 
 export interface WasysBackendOptions {
@@ -211,6 +213,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		hoistFastMem: true,
 		tailChaining: true,
 		mem32Table32: true,
+		moduleReuse: pair?.moduleReuse,
 	});
 	const compiler = await snapshotCompilerMod.createSnapshotCompiler(compilerMod, {
 		dispatch: true,
@@ -223,9 +226,16 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		mem32Table32: true,
 	});
 
-	const execution = pair ? policy.createExecution(pair.mode, compiler,
+	const moduleObservation = pair?.moduleReuse === undefined ? null
+		: (await import("../trackb/module-reuse.mjs" as string)).observeModuleCompiler(compiler);
+	const execution = pair ? policy.createExecution(pair.mode, moduleObservation?.compiler ?? compiler,
 		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
+	const executionSnapshot = () => ({
+		...execution?.snapshot(),
+		...(moduleObservation ? {modules:{...hostRuntime.stats()?.moduleReuse,
+			compiler:moduleObservation.snapshot()}} : {}),
+	});
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {
 		const envMod = (imports.env ??= {});
@@ -259,7 +269,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const errors: string[] = [];
 		const exps = kernelRef?.exports as Record<string, (...a: unknown[]) => unknown> | undefined;
 		if (execution) {
-			try { finalCounters = execution.snapshot(); }
+			try { finalCounters = executionSnapshot(); }
 			catch (error) { errors.push("execution statistics: " + String(error)); }
 		}
 		try {
@@ -321,7 +331,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const vm = await unkernelBootFn(effectiveOpts);
 		const rec = vm as unknown as Record<string, unknown>;
 		if (execution) Object.defineProperty(rec, "executionStats", {
-			get: () => finalized ? finalCounters : execution.snapshot(),
+			get: () => finalized ? finalCounters : executionSnapshot(),
 		});
 		Object.defineProperty(rec, "compilerClosedClean", {
 			configurable: true,

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Wasys contributors
+import {createModuleReuse} from './module-reuse.mjs';
 // Host-side binder for the multi-slot module installer
 // (CONTRACTS_V1.md section 2, backends/wafex/wasm/slot_manager.h).
 //
@@ -45,7 +47,9 @@
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false} = {}) {
+  fastInstantiate = true, validateImports = false, moduleReuse} = {}) {
+  if (moduleReuse !== undefined && moduleReuse !== 'observe' && moduleReuse !== 'repeat')
+    throw new TypeError('invalid module reuse mode');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   const resolveExports = () => {
@@ -79,7 +83,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports});
+                           fastInstantiate, validateImports, moduleReuse});
     host.collected = collected;
     return host;
   };
@@ -91,6 +95,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
     // A VM that never installed a block has no host slots to release.
     assertShutdown: () => host?.assertShutdown(),
     getHost: build,
+    stats: () => host?.stats() ?? null,
     collect: () => build().collected,
   };
 }
@@ -162,7 +167,8 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false}) {
+  fastInstantiate = true, validateImports = false, moduleReuse}) {
+  const reuse = moduleReuse === undefined ? null : createModuleReuse(moduleReuse);
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -311,7 +317,12 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       // Keep direct Uint8Array(buffer, ptr, len) view (measured faster than subarray in C2 W75).
       const bytes = new Uint8Array(memory.buffer, ptrIdx, lenIdx);
-      const compiled = new WebAssembly.Module(bytes);
+      let ticket = null;
+      if (reuse) {
+        try { ticket = reuse.lookup(bytes); } catch { reuse.lookupFailed(); }
+      }
+      const compiled = ticket?.module ?? (reuse
+        ? reuse.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -334,6 +345,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         liveMap.set(slotIdx, {compiled, instance, trap});
       }
       ++installs;
+      // Cache admission is optional and must never undo a successful install.
+      if (reuse && ticket) {
+        try { reuse.publish(ticket, compiled); } catch { /* allocation failure */ }
+      }
       return 0;
     } catch (err) {
       // Rollback: the C manager restores the free list itself, so the table
@@ -403,11 +418,13 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent}),
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent,
+      ...(reuse ? {moduleReuse:reuse.snapshot()} : {})}),
     // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+      reuse?.clear();
     },
   };
 }
