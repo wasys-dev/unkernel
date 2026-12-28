@@ -59,6 +59,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   shortBlocks = false,
+  singleStepExactBytes = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -69,9 +70,11 @@ export function createLinkedMemo(imports, getMemory, {
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
-  // A normal trace may terminate after its first instruction. A caller
-  // requesting single-step execution still bypasses both lookups.
-  const minDecoded = shortBlocks ? 1 : 2;
+  if (typeof singleStepExactBytes !== 'boolean')
+    throw new TypeError('singleStepExactBytes must be a boolean');
+  // Single-instruction snapshots remain bypassed unless their exact input
+  // bytes are explicitly opted into the normal memo validation path.
+  const minDecoded = shortBlocks || singleStepExactBytes ? 1 : 2;
   let shortHits = 0;
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
@@ -146,7 +149,8 @@ export function createLinkedMemo(imports, getMemory, {
     const capacity = unsignedInteger(capacityArg);
     const limit = unsignedInteger(limitArg);
     if (pc === null || inputPtr === null || inputLength === null || countPtr === null ||
-        outputPtr === null || capacity === null || limit === null || limit <= 1 ||
+        outputPtr === null || capacity === null || limit === null || limit === 0 ||
+        (limit === 1 && !singleStepExactBytes) ||
         inputLength === 0 || inputLength > MAX_SINGLE_PAGE_INPUT ||
         inputLength > PAGE_SIZE - Number(pc & 4095n)) return null;
 
@@ -518,6 +522,7 @@ export function createLinkedMemo(imports, getMemory, {
     get misses() { return misses; },
     get bypasses() { return bypasses; },
     get twoPageEnabled() { return twoPage; },
+    get singleStepExactBytesEnabled() { return singleStepExactBytes; },
     get twoPageEntries() { return twoPageEntryCount; },
     get twoPageHits() { return twoPageHits; },
     get twoPageMisses() { return twoPageMisses; },

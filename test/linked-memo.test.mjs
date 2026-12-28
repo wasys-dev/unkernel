@@ -549,7 +549,7 @@ assert.equal(snapshot.entries, 0);
 assert.equal(snapshot.bytes, 0);
 console.log('linked memo mock: PASS');
 
-// A one-instruction trace is reusable, an explicitly requested step is not.
+// A one-instruction trace is reusable, an explicitly requested step is not by default.
 for (const shortBlocks of [false, true]) {
   const mock = mockImports();
   const {imports, snapshot} = createLinkedMemo(mock.imports, () => memory,
@@ -583,4 +583,31 @@ for (const shortBlocks of [false, true]) {
   assert.equal(snapshot.moduleOutputs, outputs);
   snapshot.clear();
   assert.equal(snapshot.bytes, 0);
+}
+
+// The opt-in single-step path is keyed by full PC, limit, memory context, and
+// exact input bytes. A one-byte patch at the same PC must compile as a miss.
+{
+  const singleStepMemory = new WebAssembly.Memory({initial:2, maximum:4});
+  const mock = mockImports(singleStepMemory);
+  const {imports, snapshot} = createLinkedMemo(mock.imports, () => singleStepMemory,
+    {singleStepExactBytes:true});
+  const pc = 0x1234n;
+  const bytes = Uint8Array.of(0xe5, 2, 3, 4);
+  const compileSingle = () => compile(imports, {pc, bytes, limit:1}, singleStepMemory);
+
+  assert.equal(snapshot.singleStepExactBytesEnabled, true);
+  assert.equal(compileSingle(), MODULE.byteLength);
+  assert.equal(mock.compiles, 1);
+  assert.equal(compileSingle(), MODULE.byteLength);
+  assert.equal(mock.compiles, 1, 'identical single-step bytes reuse the cached module');
+  assert.equal(snapshot.hits, 1);
+
+  bytes[3] ^= 1;
+  assert.equal(compileSingle(), MODULE.byteLength);
+  assert.equal(mock.compiles, 2, 'a one-byte patch at the same PC misses cleanly');
+  assert.equal(snapshot.jitMissInputChanged, 1);
+  assert.equal(compileSingle(), MODULE.byteLength);
+  assert.equal(mock.compiles, 2, 'the patched bytes become reusable after recompilation');
+  assert.equal(snapshot.hits, 2);
 }
