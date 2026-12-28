@@ -58,7 +58,6 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
-  shareTwoPageSnapshots = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
     throw new TypeError('createLinkedMemo requires compile_snapshot');
@@ -68,12 +67,6 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
-  if (typeof shareTwoPageSnapshots !== 'boolean') {
-    throw new TypeError('shareTwoPageSnapshots must be a boolean');
-  }
-  if (shareTwoPageSnapshots && !twoPage) {
-    throw new TypeError('shareTwoPageSnapshots requires twoPage:true');
-  }
   const maxEntries = expanded ? 16384 : MAX_ENTRIES;
   const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
 
@@ -88,12 +81,9 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('branchHints requires get_requested_branch_page');
   }
   const entries = new Map();
-  const pageSnapshots = new Map();
   let lruHead = null;
   let lruTail = null;
   let payloadBytes = 0;
-  let sharedPageBytes = 0;
-  let sharedPageSnapshotCount = 0;
   let hits = 0;
   let misses = 0;
   let bypasses = 0;
@@ -236,35 +226,6 @@ export function createLinkedMemo(imports, getMemory, {
     lruTail = entry;
   }
 
-  function pageSnapshotKey(pageBase) {
-    return pageBase.toString(16);
-  }
-
-  function findPageSnapshot(pageBase, bytes) {
-    const bucket = pageSnapshots.get(pageSnapshotKey(pageBase));
-    if (!bucket) return null;
-    for (const snapshot of bucket) {
-      if (snapshot.bytes.byteLength === bytes.byteLength && sameBytes(snapshot.bytes, bytes)) {
-        return snapshot;
-      }
-    }
-    return null;
-  }
-
-  function releasePageSnapshot(snapshot) {
-    if (--snapshot.references !== 0) return;
-    const key = pageSnapshotKey(snapshot.pageBase);
-    const bucket = pageSnapshots.get(key);
-    if (bucket) {
-      const index = bucket.indexOf(snapshot);
-      if (index !== -1) bucket.splice(index, 1);
-      if (bucket.length === 0) pageSnapshots.delete(key);
-    }
-    sharedPageBytes -= snapshot.bytes.byteLength;
-    payloadBytes -= snapshot.bytes.byteLength;
-    --sharedPageSnapshotCount;
-  }
-
   function removeEntry(key) {
     const entry = entries.get(key);
     if (!entry) return;
@@ -276,7 +237,6 @@ export function createLinkedMemo(imports, getMemory, {
     entry.prev = null;
     entry.next = null;
     payloadBytes -= entry.payloadBytes;
-    if (entry.pageSnapshot) releasePageSnapshot(entry.pageSnapshot);
     if (entry.kind === 'two-page') --twoPageEntryCount;
     if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
@@ -360,41 +320,14 @@ export function createLinkedMemo(imports, getMemory, {
 
   function insertEntry(key, kind, context, inputCopy, wasmBytes, decoded, consumed,
                        twoPageContext = null, pageCopy = null, requestedPage = null) {
-    const sharesPage = shareTwoPageSnapshots && kind === 'two-page' && pageCopy !== null;
-    const payload = inputCopy.byteLength + wasmBytes.byteLength +
-      (!sharesPage ? (pageCopy?.byteLength ?? 0) : 0) + (requestedPage !== null ? 8 : 0);
+    const payload = inputCopy.byteLength + wasmBytes.byteLength + (pageCopy?.byteLength ?? 0) +
+      (requestedPage !== null ? 8 : 0);
     if (payload > maxPayloadBytes) return;
 
-    let pageSnapshot = sharesPage ? findPageSnapshot(twoPageContext.pageBase, pageCopy) : null;
-    const replaced = entries.get(key);
-    const survivesReplacement = pageSnapshot &&
-      (replaced?.pageSnapshot !== pageSnapshot || pageSnapshot.references > 1);
-    if (sharesPage && !survivesReplacement && payload + pageCopy.byteLength > maxPayloadBytes) return;
     removeEntry(key);
-    pageSnapshot = sharesPage ? findPageSnapshot(twoPageContext.pageBase, pageCopy) : null;
-    while (entries.size >= maxEntries || payloadBytes + payload +
-           (sharesPage && !pageSnapshot ? pageCopy.byteLength : 0) > maxPayloadBytes) {
+    while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
       if (!evictOldest()) return;
-      if (pageSnapshot?.references === 0) pageSnapshot = null;
     }
-    if (sharesPage && !pageSnapshot) {
-      pageSnapshot = {
-        pageBase: twoPageContext.pageBase,
-        bytes: pageCopy,
-        references: 0,
-      };
-      const pageKey = pageSnapshotKey(twoPageContext.pageBase);
-      let bucket = pageSnapshots.get(pageKey);
-      if (!bucket) {
-        bucket = [];
-        pageSnapshots.set(pageKey, bucket);
-      }
-      bucket.push(pageSnapshot);
-      sharedPageBytes += pageCopy.byteLength;
-      payloadBytes += pageCopy.byteLength;
-      ++sharedPageSnapshotCount;
-    }
-    if (sharesPage) ++pageSnapshot.references;
     const entry = {
       key,
       kind,
@@ -408,8 +341,7 @@ export function createLinkedMemo(imports, getMemory, {
         pageBase: twoPageContext.pageBase,
         pageLength: twoPageContext.pageLength,
         flags: twoPageContext.flags,
-        page: sharesPage ? pageSnapshot.bytes : pageCopy,
-        ...(sharesPage ? {pageSnapshot} : {}),
+        page: pageCopy,
       } : {}),
       ...(kind === 'branch-hint' ? {requestedPage} : {}),
       payloadBytes: payload,
@@ -565,9 +497,6 @@ export function createLinkedMemo(imports, getMemory, {
   const snapshot = Object.freeze({
     get entries() { return entries.size; },
     get bytes() { return payloadBytes; },
-    get sharedTwoPageSnapshotsEnabled() { return shareTwoPageSnapshots; },
-    get sharedTwoPageSnapshotCount() { return sharedPageSnapshotCount; },
-    get sharedTwoPageBytes() { return sharedPageBytes; },
     get hits() { return hits; },
     get misses() { return misses; },
     get bypasses() { return bypasses; },
@@ -593,12 +522,9 @@ export function createLinkedMemo(imports, getMemory, {
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
-      pageSnapshots.clear();
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
-      sharedPageBytes = 0;
-      sharedPageSnapshotCount = 0;
       twoPageEntryCount = 0;
       branchHintEntryCount = 0;
     },

@@ -3,7 +3,7 @@ import {sameBytes} from './same-bytes.mjs';
 
 const SLOT_COUNT = 4096;
 const MAX_STORAGE_BYTES = 8 * 1024 * 1024;
-const EXPANDED_SLOT_COUNT = 32 * 1024;
+const EXPANDED_SLOT_COUNT = 16 * 1024;
 const EXPANDED_MAX_STORAGE_BYTES = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES = 4096;
 const MAX_CIR_BYTES = 16 * 1024;
@@ -97,14 +97,6 @@ export function createCirMemo({expanded = false} = {}) {
   // One recent compile snapshot per PC. A PC with a different input or budget
   // replaces its prior entry; exact requests are compared by content.
   const entries = new Map();
-  // Cached input views may share one owned ArrayBuffer when a later PC's
-  // complete snapshot is an exact suffix of an earlier same-page snapshot.
-  // Count backing allocations, not view lengths, so eviction remains honest.
-  let backingCount = 0;
-  // At most one active candidate per guest end address keeps lookup bounded.
-  // It is the widest active input view ending there; losing it on eviction is
-  // conservative and only forfeits a possible reuse.
-  const suffixByEnd = new Map();
   const metrics = {
     lookups:0,
     hits:0,
@@ -120,9 +112,6 @@ export function createCirMemo({expanded = false} = {}) {
     parameterMismatches:0,
     entries:0,
     storageBytes:0,
-    inputBackingBytes:0,
-    cirBytes:0,
-    suffixReuses:0,
     rejectionReasons:Object.create(null),
   };
   // A lookup miss captures source bytes before the original compiler call.
@@ -140,11 +129,8 @@ export function createCirMemo({expanded = false} = {}) {
     const entry = entries.get(pc);
     if (!entry) return false;
     entries.delete(pc);
-    if (suffixByEnd.get(entry.end) === entry) suffixByEnd.delete(entry.end);
     metrics.entries--;
-    metrics.storageBytes -= entry.cir.byteLength;
-    metrics.cirBytes -= entry.cir.byteLength;
-    releaseBackingPin(entry.inputBacking);
+    metrics.storageBytes -= entry.payloadBytes;
     if (eviction) {
       metrics.evictions++;
       metrics.capacityEvictions++;
@@ -165,29 +151,6 @@ export function createCirMemo({expanded = false} = {}) {
       if (!evictOldest()) return false;
     }
     return true;
-  }
-
-  // A suffix can share storage only when both snapshots end at the same
-  // guest address and lie in the same 4 KiB guest page. The complete suffix
-  // is still compared byte-for-byte before it is reused.
-  function findSuffixInput(pc, bytes) {
-    const page = pc >> 12n;
-    const end = pc + BigInt(bytes.byteLength);
-    if (end > ((page + 1n) << 12n)) return null;
-    const entry = suffixByEnd.get(end);
-    if (!entry || entry.page !== page || entry.pc >= pc ||
-        entry.input.byteLength <= bytes.byteLength) return null;
-    const offset = Number(pc - entry.pc);
-    if (offset <= 0 || offset + bytes.byteLength !== entry.input.byteLength) return null;
-    const suffix = entry.input.subarray(offset);
-    return sameBytes(suffix, bytes) ? {input:suffix, backing:entry.inputBacking} : null;
-  }
-
-  function releaseBackingPin(backing) {
-    if (--backing.refs !== 0) return;
-    --backingCount;
-    metrics.storageBytes -= backing.byteLength;
-    metrics.inputBackingBytes -= backing.byteLength;
   }
 
   // Both lookup APIs use the same exact key check and miss capture. A miss
@@ -288,16 +251,9 @@ export function createCirMemo({expanded = false} = {}) {
     if (invalidCir) return reject(invalidCir);
 
     let inputCopy;
-    let inputBacking = null;
-    let reusedSuffix = false;
     if (captured && !samePending(captured, key.pc, key.bytes, key.limit, key.pages))
       return reject('remember_key_changed');
-    const suffix = findSuffixInput(key.pc, key.bytes);
-    if (suffix) {
-      inputCopy = suffix.input;
-      inputBacking = suffix.backing;
-      reusedSuffix = true;
-    } else if (captured) {
+    if (captured) {
       inputCopy = captured.input;
     } else {
       try {
@@ -313,52 +269,28 @@ export function createCirMemo({expanded = false} = {}) {
       return reject('copy_failed');
     }
 
-    const newBackingBytes = reusedSuffix ? 0 : inputCopy.buffer.byteLength;
-    const requiredBytes = newBackingBytes + cirCopy.byteLength;
-    if (requiredBytes > maxStorageBytes) return reject('storage_entry_too_large');
-    // Pin shared backing across makeRoom(): eviction may remove its original
-    // owner before the new suffix entry is inserted.
-    if (reusedSuffix) inputBacking.refs++;
+    const payloadBytes = inputCopy.byteLength + cirCopy.byteLength;
+    if (payloadBytes > maxStorageBytes) return reject('storage_entry_too_large');
     const prior = entries.get(key.pc);
     if (prior) {
       metrics.replacements++;
       clearEntry(key.pc);
     }
-    if (!makeRoom(requiredBytes)) {
-      if (reusedSuffix) releaseBackingPin(inputBacking);
-      return reject('storage_full');
-    }
-
-    if (!reusedSuffix) {
-      inputBacking = {
-        byteLength:inputCopy.buffer.byteLength,
-        refs:1,
-      };
-      ++backingCount;
-      metrics.storageBytes += inputBacking.byteLength;
-      metrics.inputBackingBytes += inputBacking.byteLength;
-    }
+    if (!makeRoom(payloadBytes)) return reject('storage_full');
 
     const entry = {
       pc:key.pc,
       input:inputCopy,
-      inputBacking,
-      page:key.pc >> 12n,
-      end:key.pc + BigInt(inputCopy.byteLength),
       limit:key.limit,
       pages:key.pages,
       cir:cirCopy,
       consumedBytes,
       decoded,
+      payloadBytes,
     };
     entries.set(key.pc, entry);
-    const suffixCandidate = suffixByEnd.get(entry.end);
-    if (!suffixCandidate || entry.input.byteLength > suffixCandidate.input.byteLength)
-      suffixByEnd.set(entry.end, entry);
     metrics.entries++;
-    metrics.storageBytes += cirCopy.byteLength;
-    metrics.cirBytes += cirCopy.byteLength;
-    if (reusedSuffix) metrics.suffixReuses++;
+    metrics.storageBytes += payloadBytes;
     metrics.stored++;
     return copyResult(entry);
   }
@@ -371,10 +303,6 @@ export function createCirMemo({expanded = false} = {}) {
       maxInputBytes:MAX_INPUT_BYTES,
       maxCirBytes:MAX_CIR_BYTES,
       entries:metrics.entries,
-      inputBackingCount:backingCount,
-      inputBackingBytes:metrics.inputBackingBytes,
-      cirBytes:metrics.cirBytes,
-      suffixReuses:metrics.suffixReuses,
       lookups:metrics.lookups,
       hits:metrics.hits,
       misses:metrics.misses,
@@ -394,11 +322,7 @@ export function createCirMemo({expanded = false} = {}) {
   function clear() {
     pending = null;
     entries.clear();
-    backingCount = 0;
-    suffixByEnd.clear();
     metrics.storageBytes = 0;
-    metrics.inputBackingBytes = 0;
-    metrics.cirBytes = 0;
     metrics.entries = 0;
   }
   return {lookup, lookupCopyInto, remember, snapshot, clear};

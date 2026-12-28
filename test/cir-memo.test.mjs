@@ -140,7 +140,7 @@ for (let i = 0; i < 4097; ++i) {
   assert(remember(expandedMemo, expandedPc, expandedBytes, limit, pages));
 }
 const expandedSnapshot = expandedMemo.snapshot();
-assert.equal(expandedSnapshot.slotCount, 32 * 1024);
+assert.equal(expandedSnapshot.slotCount, 16 * 1024);
 assert.equal(expandedSnapshot.storageLimitBytes, 16 * 1024 * 1024);
 assert.equal(expandedSnapshot.entries, 4097);
 assert.equal(expandedSnapshot.evictions, 0);

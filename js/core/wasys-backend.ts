@@ -245,7 +245,6 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		prevExtra?.(imports, kernel);
 	};
 
-	const counters = () => ({ ...execution.snapshot(), modules: hostRuntime.stats().moduleReuse });
 	let finalCounters: unknown;
 	let finalized = false;
 	let finalizeError: Error | null = null;
@@ -260,7 +259,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const errors: string[] = [];
 		const exps = kernelRef?.exports as Record<string, (...a: unknown[]) => unknown> | undefined;
 		if (execution) {
-			try { finalCounters = counters(); }
+			try { finalCounters = execution.snapshot(); }
 			catch (error) { errors.push("execution statistics: " + String(error)); }
 		}
 		try {
@@ -322,7 +321,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const vm = await unkernelBootFn(effectiveOpts);
 		const rec = vm as unknown as Record<string, unknown>;
 		if (execution) Object.defineProperty(rec, "executionStats", {
-			get: () => finalized ? finalCounters : counters(),
+			get: () => finalized ? finalCounters : execution.snapshot(),
 		});
 		Object.defineProperty(rec, "compilerClosedClean", {
 			configurable: true,
