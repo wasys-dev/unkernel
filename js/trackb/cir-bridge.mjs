@@ -290,6 +290,12 @@ export function createColdBridge({compiler, memory, kernelExports,
         }
         addCount(metrics.declineKinds, rejectReason + (rejectOpName ? '/' + rejectOpName : ''));
         declineMemo?.remember(pc, bytes, limit, pages, rejectReason, rejectOpName);
+        // CI diagnostics bracket only the actual linked fallback. A memo hit
+        // inside it may not invoke compiler.compile at all.
+        if (compiler.beginColdPairFallback?.(bytes)) {
+          try { return fallback('declined'); }
+          finally { compiler.endColdPairFallback(); }
+        }
         return fallback('declined');
       }
       if (compiled.needPage !== undefined) {

@@ -62,6 +62,7 @@ const PAIRING_FIELDS = Object.freeze([
 function createPairingCounts() {
   return {
     coldDeclines:0, pairs:0, allEqual:0, interrupted:0, uncaptured:0, uncomparable:0,
+    noLinkedCompile:0, budget:0, windowPrefix:0, content:0, budget32To64PrefixEqual:0,
     fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {same:0, different:0}])),
   };
 }
@@ -71,25 +72,44 @@ function privatePairInput(input) {
     !(typeof SharedArrayBuffer !== 'undefined' && input.buffer instanceof SharedArrayBuffer);
 }
 
-function equalPairBytes(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i=0; i<a.length; ++i) if (a[i] !== b[i]) return false;
+function equalPairPrefix(a, b) {
+  const length = Math.min(a.length, b.length);
+  for (let i=0; i<length; ++i) if (a[i] !== b[i]) return false;
   return true;
 }
 
-function comparePairing(previous, current, input, counts) {
+function comparePairing(previous, current, coldInput, input, counts) {
   if (!privatePairInput(input)) {
     counts.uncomparable++;
     return;
   }
   counts.pairs++;
+  const prefixEqual = equalPairPrefix(coldInput, input);
+  const bytesEqual = coldInput.length === input.length && prefixEqual;
   let allEqual = true;
   for (const name of PAIRING_FIELDS) {
-    const same = name === 'bytes' ? equalPairBytes(previous.bytes, input) : previous[name] === current[name];
+    const same = name === 'bytes' ? bytesEqual : previous[name] === current[name];
     counts.fields[name][same ? 'same' : 'different']++;
     if (!same) allEqual = false;
   }
-  if (allEqual) counts.allEqual++;
+  if (previous.limit === 32 && current.limit === 64 && prefixEqual)
+    counts.budget32To64PrefixEqual++;
+  if (allEqual) {
+    counts.allEqual++;
+    return;
+  }
+  // Classify differences once. Address, page and memory geometry take
+  // precedence, then budget, then content or a matching shorter window.
+  // Remaining option differences are reported as "other" at snapshot time.
+  const differentGeometry = previous.pc !== current.pc ||
+    previous.memoryPages !== current.memoryPages ||
+    previous.twoPage || current.twoPage || previous.twoPageBase !== current.twoPageBase ||
+    previous.inputLength > 4096 - Number(previous.pc & 4095n) ||
+    current.inputLength > 4096 - Number(current.pc & 4095n);
+  if (differentGeometry) return;
+  if (previous.limit !== current.limit) counts.budget++;
+  else if (!prefixEqual) counts.content++;
+  else if (previous.inputLength !== current.inputLength) counts.windowPrefix++;
 }
 
 // Reject unknown operations before installation. Memory profiles admit
@@ -158,6 +178,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const pairingEnabled = typeof process !== 'undefined' && process.env?.WAFEX_CI_COLD_PAIRING === '1';
   const pairingCounts = pairingEnabled ? createPairingCounts() : null;
   let pairingPending = null, pairingPageBase = null;
+  let pairingFallbackActive = false, pairingInput = null;
   let markers, markerCountTotal=0, markerCallbacks=0, markerBatchExpected=false, markerBatchReceived=false,
     accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
@@ -331,7 +352,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
       multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
-      // A decline may pair with only the immediately following compile request.
+      // A decline may pair only inside the bridge's synchronous linked fallback.
       let previousPair = pairingEnabled ? pairingPending : null;
       if (pairingEnabled) pairingPending = null;
       assert(!closed && !busy);
@@ -384,8 +405,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
           twoPageBase:pairingPageBase,
         };
         if (previousPair) {
-          if (coldTrial) pairingCounts.interrupted++;
-          else comparePairing(previousPair, pairingCurrent, snapshot, pairingCounts);
+          if (coldTrial || !pairingFallbackActive || !pairingInput) pairingCounts.interrupted++;
+          else comparePairing(previousPair, pairingCurrent, pairingInput, snapshot, pairingCounts);
           previousPair = null; // Release the old copy before a new decline can be retained.
         }
       }
@@ -428,8 +449,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
           if (pairingEnabled) {
             pairingCounts.coldDeclines++;
             if (pairingCurrent && privatePairInput(snapshot)) {
-              // Retain one owned copy only. Shared inputs cannot be compared reliably.
-              pairingCurrent.bytes = new Uint8Array(snapshot);
+              // Keep metadata only. The bridge supplies its existing private
+              // input for the duration of the synchronous fallback.
               pairingPending = pairingCurrent;
             } else {
               pairingCounts.uncaptured++;
@@ -515,13 +536,42 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     getPreRAColdStats() {
       return readPreRAColdStats();
     },
+    ...(pairingEnabled ? {
+      // The bridge owns this input and clears it in finally before returning
+      // to the guest. No input copy is retained between calls.
+      beginColdPairFallback(bytes) {
+        if (!pairingPending) return false;
+        if (!(bytes instanceof Uint8Array) || !privatePairInput(bytes) ||
+            bytes.byteLength !== pairingPending.inputLength) {
+          pairingPending = null;
+          pairingCounts.uncaptured++;
+          return false;
+        }
+        pairingFallbackActive = true;
+        pairingInput = bytes;
+        return true;
+      },
+      endColdPairFallback() {
+        if (pairingPending) {
+          // The linked memo may have served the request without compiling.
+          pairingCounts.noLinkedCompile++;
+          pairingPending = null;
+        }
+        pairingInput = null;
+        pairingFallbackActive = false;
+      },
+    } : {}),
     getColdPairingStats() {
       if (!pairingEnabled) return null;
+      const {pairs, allEqual, budget, windowPrefix, content} = pairingCounts;
       return {
-        coldDeclines:pairingCounts.coldDeclines, pairs:pairingCounts.pairs,
-        allEqual:pairingCounts.allEqual, interrupted:pairingCounts.interrupted,
+        coldDeclines:pairingCounts.coldDeclines, pairs, allEqual,
+        interrupted:pairingCounts.interrupted, noLinkedCompile:pairingCounts.noLinkedCompile,
         uncaptured:pairingCounts.uncaptured, uncomparable:pairingCounts.uncomparable,
         pending:pairingPending === null ? 0 : 1,
+        causes:{budget, windowPrefix, content, other:pairs - allEqual - budget - windowPrefix - content,
+          budget32To64PrefixEqual:pairingCounts.budget32To64PrefixEqual},
+        // fields.bytes.same already counts equal-length, fully equal bytes.
         fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {...pairingCounts.fields[name]}])),
       };
     },
@@ -532,6 +582,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         if (pairingEnabled) {
           pairingPending = null;
           pairingPageBase = null;
+          pairingInput = null;
+          pairingFallbackActive = false;
         }
         e.WafexCloseCompiler();
       }
