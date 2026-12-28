@@ -277,7 +277,10 @@ export function createColdBridge({compiler, memory, kernelExports,
         }
       }
       if (!canAttempt) {
-        if (fork) fork.bypassed++;
+        if (fork) {
+          fork.bypassed++;
+          console.error('fixture bypass', fork === forkPC.source ? 'parent' : 'child', rejectReason);
+        }
         return fallback(rejectReason);
       }
 
@@ -285,6 +288,11 @@ export function createColdBridge({compiler, memory, kernelExports,
       // the owned snapshot immediately after that read-only gate and before
       // memo/compiler work; rejected requests never consume local bytes.
       const bytes = inputSnapshot ?? inputView.slice();
+      if (fork) {
+        const tag = fork === forkPC.source ? 'parent' : 'child';
+        const label = bytes[21] === 0x51 ? 'original' : bytes[21] === 0x62 ? 'modified' : 'other';
+        console.error('fixture request', tag, label, bytes.length, limit, pages, readOnly, relocationMemo?.snapshot());
+      }
       metrics.attempts++;
       if (fork) fork.attempts++;
       let cached;
