@@ -29,6 +29,7 @@ export interface WafexRuntime {
 	kernel: WebAssembly.Module;
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
+	residency?: 8 | 16 | 32 | "adaptive";
 }
 
 export interface WasysBackendOptions {
@@ -224,7 +225,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	});
 
 	const execution = pair ? policy.createExecution(pair.mode, compiler,
-		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports) : null;
+		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports, pair.residency) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {

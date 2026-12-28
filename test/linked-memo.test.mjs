@@ -584,3 +584,22 @@ for (const shortBlocks of [false, true]) {
   snapshot.clear();
   assert.equal(snapshot.bytes, 0);
 }
+
+{
+  const mock = mockImports();
+  const {imports, snapshot} = createLinkedMemo(mock.imports, () => memory, {residency:'adaptive'});
+  const run = i => compile(imports, {pc:0x10000n + BigInt(i) * 4n});
+  for (let i = 0; i < 8192; ++i) run(i);
+  assert.equal(snapshot.historyKeys, 4096);
+  assert.equal(snapshot.growths, 0);
+  for (let i = 0; i < 64; ++i) run(i);
+  assert.equal(mock.compiles, 8192 + 64);
+  assert.equal(snapshot.maxPayloadBytes, 16 * 1024 * 1024);
+  for (let i = 8192; i < 13000; ++i) run(i);
+  for (let i = 4200; i < 4264; ++i) run(i);
+  assert.equal(snapshot.maxPayloadBytes, 32 * 1024 * 1024);
+  assert.equal(snapshot.historyKeys, 0);
+  snapshot.clear();
+  assert.equal(snapshot.maxPayloadBytes, 8 * 1024 * 1024);
+  assert.equal(snapshot.entries, 0);
+}

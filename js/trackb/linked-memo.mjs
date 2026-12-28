@@ -58,6 +58,7 @@ export function createLinkedMemo(imports, getMemory, {
   twoPage = false,
   branchHints = false,
   expanded = false,
+  residency = expanded ? 32 : 8,
   shortBlocks = false,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
@@ -73,8 +74,24 @@ export function createLinkedMemo(imports, getMemory, {
   // requesting single-step execution still bypasses both lookups.
   const minDecoded = shortBlocks ? 1 : 2;
   let shortHits = 0;
-  const maxEntries = expanded ? 16384 : MAX_ENTRIES;
-  const maxPayloadBytes = expanded ? 32 * 1024 * 1024 : MAX_PAYLOAD_BYTES;
+  if (![8, 16, 32, 'adaptive'].includes(residency)) throw new TypeError('Unsupported residency');
+  const initialScale = residency === 'adaptive' ? 1 : residency / 8;
+  let maxEntries = MAX_ENTRIES * initialScale;
+  let maxPayloadBytes = MAX_PAYLOAD_BYTES * initialScale;
+
+  // A key is only a working-set hint. Never carry guest bytes or authorize
+  // execution via the history. A one-pass stream alone cannot grow the cache.
+  const history = residency === 'adaptive' ? new Map() : null;
+  let returns = 0;
+  let growths = 0;
+  function noteAdmission(key) {
+    if (!history?.delete(key) || ++returns < 64) return;
+    maxEntries *= 2;
+    maxPayloadBytes *= 2;
+    ++growths;
+    returns = 0;
+    history.clear();
+  }
 
   const compileSinglePage = imports.compile_snapshot;
   const compileTwoPageOriginal = imports.compile_snapshot_2page;
@@ -254,6 +271,10 @@ export function createLinkedMemo(imports, getMemory, {
 
   function evictOldest() {
     if (!lruHead) return false;
+    if (history && maxEntries < 4 * MAX_ENTRIES && lruHead.kind !== 'branch-hint') {
+      if (history.size >= MAX_ENTRIES) history.delete(history.keys().next().value);
+      history.set(lruHead.key, true);
+    }
     removeEntry(lruHead.key);
     ++capacityEvictions;
     return true;
@@ -337,6 +358,7 @@ export function createLinkedMemo(imports, getMemory, {
       (requestedPage !== null ? 8 : 0);
     if (payload > maxPayloadBytes) return;
 
+    if (history && kind !== 'branch-hint') noteAdmission(key);
     removeEntry(key);
     while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
       if (!evictOldest()) return;
@@ -534,11 +556,17 @@ export function createLinkedMemo(imports, getMemory, {
     get jitMissOutputCapacity() { return jitMissOutputCapacity; },
     get jitMissOutputUnavailable() { return jitMissOutputUnavailable; },
     get capacityEvictions() { return capacityEvictions; },
+    get growths() { return growths; },
+    get historyKeys() { return history?.size ?? 0; },
     get expandedEnabled() { return expanded; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
+      history?.clear();
+      returns = growths = 0;
+      maxEntries = MAX_ENTRIES * initialScale;
+      maxPayloadBytes = MAX_PAYLOAD_BYTES * initialScale;
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;

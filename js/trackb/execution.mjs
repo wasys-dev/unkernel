@@ -19,7 +19,7 @@ export function checkRuntime(kernel, compiler, mode) {
   }
 }
 
-export function createExecution(mode, compiler, createImports, memory, kernelExports) {
+export function createExecution(mode, compiler, createImports, memory, kernelExports, residency) {
   let calls = 0;
   const observed = Object.create(compiler, {
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
@@ -27,7 +27,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const imports = createImports(observed, memory);
   const hybrid = mode === 'hybrid';
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
-    twoPage:true, shortBlocks:true, branchHints:hybrid, expanded:hybrid,
+    twoPage:true, shortBlocks:true, branchHints:hybrid, expanded:hybrid, residency,
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
