@@ -90,7 +90,7 @@ function relocate(entry, pc) {
     view.setBigUint64(8, pc, true);
     if (entry.mask & 2) view.setBigUint64(16, newFallthrough, true);
     if (entry.mask & 4) view.setBigUint64(24, newTaken, true);
-    return {cir, consumedBytes:entry.consumedBytes, decoded:entry.decoded};
+    return {cir, consumedBytes:entry.consumedBytes, decoded:entry.decoded, sourcePC:entry.pc};
   } catch { return null; }
 }
 

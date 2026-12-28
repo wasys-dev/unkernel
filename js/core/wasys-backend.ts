@@ -224,7 +224,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	});
 
 	const execution = pair ? policy.createExecution(pair.mode, compiler,
-		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports) : null;
+		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports, {shadowRelocation: true}) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {

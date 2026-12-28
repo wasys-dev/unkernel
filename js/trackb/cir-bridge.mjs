@@ -5,6 +5,19 @@ const CIR3_MIN_BYTES = 40;
 const CIR3_MAGIC = [0x43, 0x49, 0x52, 0x33];
 const TIMING_SAMPLE_LIMIT = 4096;
 
+// CI fixture addresses. These labels identify the fixture pages, not OS PIDs.
+const FORK_SOURCE_PC = 0x4000000000n;
+const FORK_DEST_PC = 0x5000000000n;
+
+function forkPageCounts() {
+  return {
+    requests:0, bypassed:0, attempts:0,
+    lookupAttempts:0, lookupHits:0, lookupMisses:0, candidateRejected:0,
+    rememberAttempts:0, stored:0, rememberRejected:0, coldDeclines:0, invalidCir:0,
+    stageSucceeded:0, stageRejected:0, stageThrows:0, relocationStaged:0,
+  };
+}
+
 function u32(value) {
   return typeof value === 'bigint' ? Number(value) : (Number(value) >>> 0);
 }
@@ -84,6 +97,9 @@ export function createColdBridge({compiler, memory, kernelExports,
     throw new TypeError('compiler, memory(), and kernelExports() are required');
   }
 
+  // Enabled only for the CI fork fixture. Diagnostics never select a candidate.
+  const forkPC = typeof process !== 'undefined' && process.env?.WAFEX_CI_FORK_PC === '1'
+    ? {source:forkPageCounts(), destination:forkPageCounts(), sourceToDestinationStaged:0} : null;
   const metrics = {
     variant: trialEnabled ? 'cold' : 'single',
     timingEnabled: Boolean(timingEnabled),
@@ -179,6 +195,8 @@ export function createColdBridge({compiler, memory, kernelExports,
       relocationHits: metrics.relocationHits,
       relocationShadowChecks: metrics.relocationShadowChecks,
       relocationShadowFailures: metrics.relocationShadowFailures,
+      forkPC:forkPC ? {source:{...forkPC.source}, destination:{...forkPC.destination},
+        sourceToDestinationStaged:forkPC.sourceToDestinationStaged} : null,
       compileTiming: {
         enabled: metrics.timingEnabled,
         calls: metrics.timingEnabled ? metrics.compileCalls : 0,
@@ -203,6 +221,9 @@ export function createColdBridge({compiler, memory, kernelExports,
       }
 
       const pc = asU64(pcArg);
+      const fork = !forkPC ? null : pc === FORK_SOURCE_PC ? forkPC.source
+        : pc === FORK_DEST_PC ? forkPC.destination : null;
+      if (fork) fork.requests++;
       // Construct the bounded view immediately so invalid ptr/length pairs
       // still fail here. Direct linked fallbacks consume the original ptr and
       // length, so they do not need an owned byte snapshot.
@@ -256,6 +277,7 @@ export function createColdBridge({compiler, memory, kernelExports,
         }
       }
       if (!canAttempt) {
+        if (fork) fork.bypassed++;
         return fallback(rejectReason);
       }
 
@@ -264,6 +286,7 @@ export function createColdBridge({compiler, memory, kernelExports,
       // memo/compiler work; rejected requests never consume local bytes.
       const bytes = inputSnapshot ?? inputView.slice();
       metrics.attempts++;
+      if (fork) fork.attempts++;
       let cached;
       if (typeof memo?.lookupCopyInto === 'function') {
         cached = memo.lookupCopyInto(pc, bytes, limit, pages, entry => {
@@ -292,12 +315,19 @@ export function createColdBridge({compiler, memory, kernelExports,
       const relocationProfile = readOnly ? 1 : 0;
       let relocated = null;
       if (!cached && relocationMemo) {
+        if (fork) fork.lookupAttempts++;
         const candidate = relocationMemo.lookup(pc, bytes, limit, pages, relocationProfile);
+        if (fork) {
+          if (candidate) fork.lookupHits++;
+          else fork.lookupMisses++;
+        }
         if (candidate) {
           const invalidReason = validateCirCandidate(candidate, pc, bytes.byteLength, remaining,
             limit, u32(capacity), typeof exps?.kwfex_abi10_cir_stage_draft === 'function');
-          if (invalidReason) addCount(metrics.failureReasons, 'relocation_' + invalidReason);
-          else relocated = candidate;
+          if (invalidReason) {
+            if (fork) fork.candidateRejected++;
+            addCount(metrics.failureReasons, 'relocation_' + invalidReason);
+          } else relocated = candidate;
         }
       }
       // A remembered decline is only a JIT policy hint. The linked compiler
@@ -317,6 +347,7 @@ export function createColdBridge({compiler, memory, kernelExports,
         }
       }
       if (compiled.coldDeclined) {
+        if (fork) fork.coldDeclines++;
         if (!probe || !linkedFallback) throw Error('unexpected cold probe decline');
         const {rejectReason, rejectOpName} = compiled;
         if (!/^[A-Za-z0-9_]{1,47}$/.test(rejectReason ?? '') ||
@@ -349,6 +380,7 @@ export function createColdBridge({compiler, memory, kernelExports,
       }, pc, bytes.byteLength, remaining, limit, u32(capacity),
       typeof exps?.kwfex_abi10_cir_stage_draft === 'function');
       if (invalidReason) {
+        if (fork) fork.invalidCir++;
         addCount(metrics.failureReasons, invalidReason);
         return fallback(invalidReason);
       }
@@ -362,25 +394,39 @@ export function createColdBridge({compiler, memory, kernelExports,
         staged = Number(exps.kwfex_abi10_cir_stage_draft(
           pc, consumedBytes, BigInt(u32(output)), cirLength));
       } catch (error) {
+        if (fork) fork.stageThrows++;
         addCount(metrics.failureReasons, 'stage_throw');
         throw error;
       }
       if (staged === 1) {
+        if (fork) fork.stageSucceeded++;
         if (memo && !cached) memo.remember(pc, bytes, limit, pages, {cir, consumedBytes, decoded});
         if (relocationMemo && !cached && !relocated) {
           const relocationMask = compiled.telemetry?.relocationMask ?? 0;
           if (relocationMask !== 0) {
-            relocationMemo.remember(pc, bytes, limit, pages, relocationProfile,
+            const stored = relocationMemo.remember(pc, bytes, limit, pages, relocationProfile,
               {cir, consumedBytes, decoded, relocationMask});
+            if (fork) {
+              fork.rememberAttempts++;
+              if (stored) fork.stored++;
+              else fork.rememberRejected++;
+            }
           }
         }
-        if (relocated) metrics.relocationHits++;
+        if (relocated) {
+          metrics.relocationHits++;
+          if (fork) fork.relocationStaged++;
+          // Only count the exact selected source after StageDraft accepts it.
+          if (forkPC && pc === FORK_DEST_PC && relocated.sourcePC === FORK_SOURCE_PC)
+            forkPC.sourceToDestinationStaged++;
+        }
         metrics.hits++;
         metrics.stagedBytes += cirLength;
         return -5;
       }
 
       // A rejected stage is not a cache hit and never returns the draft sentinel.
+      if (fork) fork.stageRejected++;
       addCount(metrics.failureReasons, 'stage_rejected');
       return fallback('stage_rejected');
     },
