@@ -46,7 +46,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const relocationMemo = relocationEnabled ? createRelocationMemo() : null;
   const bridge = hybrid && createColdBridge({
     compiler, memory, kernelExports, memo, relocationMemo, shadowRelocation, trialEnabled:true, probe:true,
-    timingEnabled:false, linkedFallback:backend.compile_snapshot,
+    readOnly:true, timingEnabled:false, linkedFallback:backend.compile_snapshot,
   });
   let configured = false;
   return {
@@ -76,7 +76,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
       // Diagnostic records can outlive the VM. Keep mutable cache methods
       // and the closures they capture out of those records.
       const {clear: unused, ...linkCounters} = linked?.snapshot ?? {};
-      return {mode, calls, stats:readCirExecStats(kernelExports(), memory()),
+      return {mode, calls, ciReadOnly:true, stats:readCirExecStats(kernelExports(), memory()),
         ...(PC_PRERA_CI_ENABLED ? {preRA:compiler.getPreRAColdStats?.() ?? null} : {}),
         linked:linked ? linkCounters : null,
         cold:hybrid ? bridge.snapshot() : null,
