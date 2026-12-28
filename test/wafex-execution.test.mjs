@@ -29,3 +29,28 @@ test('hybrid selects authorization before promotion and falls back on a forced s
     assert.deepEqual(events.splice(0), [['authorize',1],['enable',1,128],'fallback','fallback']);
   }
 });
+
+test('memo reuse repeats only the request, not a stale second-page authorization', () => {
+  const memory = new WebAssembly.Memory({initial:1});
+  let requests = 0;
+  function run(policy) {
+    return createExecution('memo', {}, () => ({
+      compile_snapshot() { ++requests; return 5; },
+      get_requested_branch_page() { return 0x4000n; },
+      compile_snapshot_2page() { throw Error('requires a fresh authorized second page'); },
+      take_consumed_bytes() { return 0; },
+    }), () => memory, () => ({}), policy);
+  }
+  for (const policy of [undefined, 'large', 'reuse']) {
+    requests = 0;
+    const instance = run(policy);
+    for (let i = 0; i < 3; ++i) {
+      if (i === 2) new Uint8Array(memory.buffer)[0] ^= 1;
+      assert.equal(instance.imports.compile_snapshot(400n,0,4,40,64,2048,8), 5);
+      assert.equal(instance.imports.get_requested_branch_page(), 0x4000n);
+    }
+    assert.equal(requests, policy === 'reuse' ? 2 : 3);
+    instance.release();
+  }
+  assert.throws(() => run('unknown'), TypeError);
+});

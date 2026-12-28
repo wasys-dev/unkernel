@@ -19,15 +19,18 @@ export function checkRuntime(kernel, compiler, mode) {
   }
 }
 
-export function createExecution(mode, compiler, createImports, memory, kernelExports) {
+export function createExecution(mode, compiler, createImports, memory, kernelExports, memoPolicy) {
   let calls = 0;
   const observed = Object.create(compiler, {
     compile: {value: (...args) => { ++calls; return compiler.compile(...args); }},
   });
   const imports = createImports(observed, memory);
   const hybrid = mode === 'hybrid';
+  if (memoPolicy !== undefined && (mode !== 'memo' || !['large','reuse'].includes(memoPolicy)))
+    throw new TypeError('Invalid memo policy for this execution mode');
   const linked = mode === 'jit' ? null : createLinkedMemo(imports, memory, {
-    twoPage:true, shortBlocks:true, branchHints:hybrid, expanded:hybrid,
+    twoPage:true, shortBlocks:true, branchHints:hybrid || memoPolicy === 'reuse',
+    expanded:hybrid || memoPolicy !== undefined,
   });
   const backend = linked?.imports ?? imports;
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
