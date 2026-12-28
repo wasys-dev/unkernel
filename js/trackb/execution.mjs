@@ -31,6 +31,17 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
     throw Error('PC relocation CI requires compiler relocation support');
   const relocationEnabled = hybrid && (PC_PRERA_CI_ENABLED
     ? PC_PRERA_CI_MODE >= 2 : compiler.supportsCirRelocation === true);
+  // CI only. This separate untimed boot admits only drafts whose producer
+  // actually stopped before register allocation. Never infer provenance from
+  // the relocation mask: the post-RA exporter can use the same mask.
+  const verifyPreRA = PC_PRERA_CI_ENABLED && typeof process !== 'undefined' &&
+    process.env?.WAFEX_CI_PRE_ONLY_SHADOW === '1';
+  if (verifyPreRA) {
+    if (PC_PRERA_CI_MODE !== 3 || !relocationEnabled ||
+        typeof compiler.getPreRAColdStats !== 'function')
+      throw Error('Pre-RA shadow requires both compiler and relocation support');
+    shadowRelocation = true;
+  }
   if (shadowRelocation && !relocationEnabled)
     throw Error('CIR relocation shadow requires a supporting hybrid compiler');
   let calls = 0;
@@ -45,7 +56,7 @@ export function createExecution(mode, compiler, createImports, memory, kernelExp
   const memo = hybrid ? createCirMemo({expanded:true,segmented:true}) : null;
   const relocationMemo = relocationEnabled ? createRelocationMemo() : null;
   const bridge = hybrid && createColdBridge({
-    compiler, memory, kernelExports, memo, relocationMemo, shadowRelocation, trialEnabled:true, probe:true,
+    compiler, memory, kernelExports, memo, relocationMemo, shadowRelocation, verifyPreRA, trialEnabled:true, probe:true,
     timingEnabled:false, linkedFallback:backend.compile_snapshot,
   });
   let configured = false;

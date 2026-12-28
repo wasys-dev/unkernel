@@ -77,14 +77,19 @@ function compileJit(compile, memory, pc, bytes, limit, pages,
 
 export function createColdBridge({compiler, memory, kernelExports,
     trialEnabled = false, linkedFallback, probe = false, readOnly = false, memo, declineMemo,
-    relocationMemo, shadowRelocation = false, timingEnabled =
+    relocationMemo, shadowRelocation = false, verifyPreRA = false, timingEnabled =
       (typeof process !== 'undefined' && process.env?.CIR_BRIDGE_TIMING === '1')}) {
   if (!compiler || typeof compiler.compile !== 'function' ||
       typeof memory !== 'function' || typeof kernelExports !== 'function') {
     throw new TypeError('compiler, memory(), and kernelExports() are required');
   }
 
+  if (verifyPreRA && (!shadowRelocation || !relocationMemo ||
+      typeof compiler.getPreRAColdStats !== 'function'))
+    throw new Error('Pre-RA verification requires shadow comparison and compiler counters');
   const metrics = {
+    preRAProducers: 0,
+    preRAComparisons: 0,
     variant: trialEnabled ? 'cold' : 'single',
     timingEnabled: Boolean(timingEnabled),
     attempts: 0,
@@ -177,6 +182,8 @@ export function createColdBridge({compiler, memory, kernelExports,
       emittedBytesByKind: {...metrics.emittedBytesByKind},
       stagedBytes: metrics.stagedBytes,
       relocationHits: metrics.relocationHits,
+      ...(verifyPreRA ? {preRAProducers:metrics.preRAProducers,
+        preRAComparisons:metrics.preRAComparisons} : {}),
       relocationShadowChecks: metrics.relocationShadowChecks,
       relocationShadowFailures: metrics.relocationShadowFailures,
       compileTiming: {
@@ -305,16 +312,22 @@ export function createColdBridge({compiler, memory, kernelExports,
       if (!cached && !relocated && probe && linkedFallback && declineMemo?.lookup(pc, bytes, limit, pages))
         return fallback('remembered_decline');
       if (relocated && shadowRelocation) metrics.relocationShadowChecks++;
+      const before = verifyPreRA && !cached ? compiler.getPreRAColdStats() : null;
       const compiled = cached ? {coldIR:cached.directCopied ? null : cached.cir}
         : relocated && !shadowRelocation ? {coldIR:relocated.cir} : compileCold(pc, bytes, limit, pages);
+      const after = before ? compiler.getPreRAColdStats() : null;
+      const early = before && after.exportHits === before.exportHits + 1 &&
+        after.totalRARuns === before.totalRARuns;
       if (relocated && shadowRelocation) {
         const actualConsumed = Number(compiler.getLastDecodedBytes?.() ?? 0);
         const actualDecoded = Number(compiled?.telemetry?.decoded ?? 0);
-        if (!(compiled?.coldIR instanceof Uint8Array) || !sameBytes(compiled.coldIR, relocated.cir) ||
+        if ((verifyPreRA && (!early || !compiled?.telemetry?.relocationMask)) ||
+            !(compiled?.coldIR instanceof Uint8Array) || !sameBytes(compiled.coldIR, relocated.cir) ||
             actualConsumed !== relocated.consumedBytes || actualDecoded !== relocated.decoded) {
           metrics.relocationShadowFailures++;
           throw Error('CIR relocation shadow mismatch');
         }
+        if (verifyPreRA) metrics.preRAComparisons++;
       }
       if (compiled.coldDeclined) {
         if (!probe || !linkedFallback) throw Error('unexpected cold probe decline');
@@ -367,11 +380,12 @@ export function createColdBridge({compiler, memory, kernelExports,
       }
       if (staged === 1) {
         if (memo && !cached) memo.remember(pc, bytes, limit, pages, {cir, consumedBytes, decoded});
-        if (relocationMemo && !cached && !relocated) {
+        if (relocationMemo && !cached && !relocated && (!verifyPreRA || early)) {
           const relocationMask = compiled.telemetry?.relocationMask ?? 0;
           if (relocationMask !== 0) {
-            relocationMemo.remember(pc, bytes, limit, pages, relocationProfile,
+            const stored = relocationMemo.remember(pc, bytes, limit, pages, relocationProfile,
               {cir, consumedBytes, decoded, relocationMask});
+            if (verifyPreRA && stored) metrics.preRAProducers++;
           }
         }
         if (relocated) metrics.relocationHits++;

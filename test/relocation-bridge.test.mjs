@@ -144,6 +144,29 @@ test('shadow recompiles and compares bytes, consumed length and decoded count', 
   }
 });
 
+test('Pre-RA shadow excludes post-RA producers and rejects a fallback at the destination', () => {
+  for (const postAt of [0, 1, 2]) {
+    const rig = makeRig();
+    rig.compiler.getPreRAColdStats = () => {
+      const totalRARuns = Number(postAt > 0 && rig.coldCalls() >= postAt);
+      return {totalRARuns, exportHits:rig.coldCalls() - totalRARuns};
+    };
+    const bridge = createColdBridge({compiler:rig.compiler, memory:() => rig.memory,
+      kernelExports:() => rig.kernel, trialEnabled:true, probe:true,
+      relocationMemo:createRelocationMemo(), shadowRelocation:true, verifyPreRA:true});
+    assert.equal(rig.request(bridge, A), -5);
+    assert.equal(bridge.snapshot().preRAProducers, Number(postAt !== 1));
+    if (postAt === 2) {
+      assert.throws(() => rig.request(bridge, B), /shadow mismatch/);
+      assert.equal(rig.stages.length, 1);
+    } else {
+      assert.equal(rig.request(bridge, B), -5);
+      assert.equal(bridge.snapshot().preRAComparisons, Number(postAt === 0));
+    }
+    assert.equal(rig.coldCalls(), 2);
+  }
+});
+
 test('read-only and ordinary profiles never share a relocation entry', () => {
   const rig = makeRig(), relocationMemo = createRelocationMemo();
   const bridge = readOnly => createColdBridge({compiler:rig.compiler, memory:() => rig.memory,
