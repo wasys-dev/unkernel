@@ -30,6 +30,7 @@ export interface WafexRuntime {
 	compiler: WebAssembly.Module;
 	mode: "jit" | "memo" | "hybrid";
 	memoPolicy?: "large" | "reuse";
+	moduleReuse?: "measure" | "ghost";
 }
 
 export interface WasysBackendOptions {
@@ -206,6 +207,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	let kernelRef: { exports?: Record<string, unknown> } | null = null;
 	const hostRuntime = await slotHostMod.createWafexHostRuntime(() => kernelRef, {
 		general: true,
+		moduleReuse: pair?.moduleReuse,
 		snapshotBlock: snapshotBlockMod,
 		memory: () => memory,
 		multiblock: true,
@@ -260,7 +262,8 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const errors: string[] = [];
 		const exps = kernelRef?.exports as Record<string, (...a: unknown[]) => unknown> | undefined;
 		if (execution) {
-			try { finalCounters = execution.snapshot(); }
+			try { finalCounters = {...execution.snapshot(),
+          ...(pair?.moduleReuse ? {moduleReuse:hostRuntime.stats().moduleReuse} : {})}; }
 			catch (error) { errors.push("execution statistics: " + String(error)); }
 		}
 		try {
@@ -322,7 +325,8 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		const vm = await unkernelBootFn(effectiveOpts);
 		const rec = vm as unknown as Record<string, unknown>;
 		if (execution) Object.defineProperty(rec, "executionStats", {
-			get: () => finalized ? finalCounters : execution.snapshot(),
+			get: () => finalized ? finalCounters : {...execution.snapshot(),
+        ...(pair?.moduleReuse ? {moduleReuse:hostRuntime.stats().moduleReuse} : {})},
 		});
 		Object.defineProperty(rec, "compilerClosedClean", {
 			configurable: true,

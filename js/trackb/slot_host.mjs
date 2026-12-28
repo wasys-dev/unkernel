@@ -27,6 +27,8 @@
 //     eviction) is an idempotent no-op counted in freeIdempotent. Anything
 //     outside the managed pool throws loudly and bumps freeRejects.
 //
+import {createModuleGhost} from './module-ghost.mjs';
+
 // wasm64 tables are i64-indexed: every table.get/table.set takes BigInt.
 
 // One-call adoption factory for the official CPU backend (C2) and ELF
@@ -45,7 +47,7 @@
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false} = {}) {
+  fastInstantiate = true, validateImports = false, moduleReuse} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   const resolveExports = () => {
@@ -79,7 +81,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports});
+                           fastInstantiate, validateImports, moduleReuse});
     host.collected = collected;
     return host;
   };
@@ -90,6 +92,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
               kw_host_jit_free: delegate('kw_host_jit_free')},
     // A VM that never installed a block has no host slots to release.
     assertShutdown: () => host?.assertShutdown(),
+    stats: () => host?.stats() ?? { ...(moduleReuse ? {moduleReuse:{mode:moduleReuse}} : {}) },
     getHost: build,
     collect: () => build().collected,
   };
@@ -162,7 +165,8 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false}) {
+  fastInstantiate = true, validateImports = false, moduleReuse}) {
+  const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -311,7 +315,12 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       // Keep direct Uint8Array(buffer, ptr, len) view (measured faster than subarray in C2 W75).
       const bytes = new Uint8Array(memory.buffer, ptrIdx, lenIdx);
-      const compiled = new WebAssembly.Module(bytes);
+      let ticket = null;
+      if (moduleHost) {
+        try { ticket = moduleHost.lookup(bytes); } catch { moduleHost.lookupFailed(); }
+      }
+      const compiled = ticket?.module ?? (moduleHost
+        ? moduleHost.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -322,7 +331,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
               !(tailChaining && name === 'WafexResolveTailTarget') &&
               !(hoistFastMem && FASTMEM_IMPORTS.includes(name)))
             throw Error(`import env.${name} is not an approved general ExternalMM helper`);
-      const instance = instantiateBlock(compiled);
+      const instance = moduleHost ? moduleHost.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
       table.set(key, run);
@@ -334,6 +343,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         liveMap.set(slotIdx, {compiled, instance, trap});
       }
       ++installs;
+      if (moduleHost && ticket && !ticket.module) {
+        try { moduleHost.publish(ticket, compiled); } catch { /* optional cache only */ }
+      }
       return 0;
     } catch (err) {
       // Rollback: the C manager restores the free list itself, so the table
@@ -403,11 +415,13 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent}),
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent,
+      ...(moduleHost ? {moduleReuse:moduleHost.snapshot()} : {})}),
     // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+      moduleHost?.clear();
     },
   };
 }
