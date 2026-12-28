@@ -74,7 +74,7 @@ test('owned handoff preserves original source through aliased output and consume
   assert.equal(memo.snapshot.replayedOutputs,1);
 });
 
-test('a cached page request still requires a fresh second page and respects single step', () => {
+for (const indexedHints of [false, true]) test('page request rechecks second page; indexed=' + indexedHints, () => {
   const memory = new WebAssembly.Memory({initial:2});
   const ram = new Uint8Array(memory.buffer);
   ram.set(input,32);
@@ -93,7 +93,7 @@ test('a cached page request still requires a fresh second page and respects sing
     },
   };
   const imports = createSnapshotImports(compiler,()=>memory,{reuseOwnedInput:true});
-  const memo = createLinkedMemo(imports,()=>memory,{twoPage:true,branchHints:true,shortBlocks:true});
+  const memo = createLinkedMemo(imports,()=>memory,{twoPage:true,branchHints:true,shortBlocks:true,indexedHints});
   const single = limit => memo.imports.compile_snapshot(0x1100n,32n,8,9000n,16384n,64,limit);
   const two = () => memo.imports.compile_snapshot_2page(0x1100n,32n,8,0x9000n,4096n,4096,
     9000n,16384n,64,8,0x01000000);
@@ -118,4 +118,12 @@ test('a cached page request still requires a fresh second page and respects sing
   assert.equal(single(1),12);
   assert.equal(calls,5);
   assert.equal(memo.snapshot.branchHintHits,2);
+  if (indexedHints) {
+    assert.equal(single(7),5);
+    assert.equal(single(8),5); // the previous limit was replaced
+    assert.equal(calls,7);
+    memo.snapshot.clear();
+    assert.equal(single(8),5);
+    assert.equal(calls,8);
+  }
 });

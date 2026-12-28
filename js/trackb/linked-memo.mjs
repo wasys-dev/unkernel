@@ -60,6 +60,7 @@ export function createLinkedMemo(imports, getMemory, {
   branchHints = false,
   expanded = false,
   shortBlocks = false,
+  indexedHints = false,
   timing = null,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
@@ -69,6 +70,8 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof twoPage !== 'boolean') throw new TypeError('twoPage must be a boolean');
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
+  if (typeof indexedHints !== 'boolean' || (indexedHints && !branchHints))
+    throw new TypeError('indexedHints requires branchHints:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
   // A normal trace may terminate after its first instruction. A caller
@@ -91,6 +94,9 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('branchHints requires get_requested_branch_page');
   }
   const entries = new Map();
+  // At most one hint per PC in this experiment. Other contexts miss and
+  // replace it; the ordinary exact byte and parameter checks remain below.
+  const hintByPC = indexedHints ? new Map() : null;
   let lruHead = null;
   let lruTail = null;
   let payloadBytes = 0;
@@ -257,7 +263,10 @@ export function createLinkedMemo(imports, getMemory, {
     entry.next = null;
     payloadBytes -= entry.payloadBytes;
     if (entry.kind === 'two-page') --twoPageEntryCount;
-    if (entry.kind === 'branch-hint') --branchHintEntryCount;
+    if (entry.kind === 'branch-hint') {
+      --branchHintEntryCount;
+      if (hintByPC?.get(entry.pc) === entry) hintByPC.delete(entry.pc);
+    }
   }
 
   function evictOldest() {
@@ -326,7 +335,7 @@ export function createLinkedMemo(imports, getMemory, {
   function tryBranchHint(context) {
     const activeBuffer = context.memory.buffer;
     if (!activeBuffer || activeBuffer.byteLength !== context.pages * MEMORY_PAGE_SIZE) return false;
-    const entry = entries.get(branchHintKey(context));
+    const entry = hintByPC ? hintByPC.get(context.pc) : entries.get(branchHintKey(context));
     if (!entry || entry.kind !== 'branch-hint' || entry.limit !== context.limit ||
         entry.pages !== context.pages || entry.input.byteLength !== context.inputLength ||
         !equalViewToCopy(context.input, entry.input)) return false;
@@ -345,6 +354,10 @@ export function createLinkedMemo(imports, getMemory, {
       (requestedPage !== null ? 8 : 0);
     if (payload > maxPayloadBytes) return;
 
+    if (kind === 'branch-hint' && hintByPC) {
+      const previous = hintByPC.get(context.pc);
+      if (previous) removeEntry(previous.key);
+    }
     removeEntry(key);
     while (entries.size >= maxEntries || payloadBytes + payload > maxPayloadBytes) {
       if (!evictOldest()) return;
@@ -364,7 +377,7 @@ export function createLinkedMemo(imports, getMemory, {
         flags: twoPageContext.flags,
         page: pageCopy,
       } : {}),
-      ...(kind === 'branch-hint' ? {requestedPage} : {}),
+      ...(kind === 'branch-hint' ? {requestedPage, pc:context.pc} : {}),
       payloadBytes: payload,
       prev: lruTail,
       next: null,
@@ -375,16 +388,30 @@ export function createLinkedMemo(imports, getMemory, {
     lruTail = entry;
     payloadBytes += payload;
     if (kind === 'two-page') ++twoPageEntryCount;
-    if (kind === 'branch-hint') ++branchHintEntryCount;
+    if (kind === 'branch-hint') {
+      ++branchHintEntryCount;
+      hintByPC?.set(context.pc, entry);
+    }
   }
 
   function compileSnapshot(...args) {
     clearPending();
-    const branchContext = branchHints ? requestBranchHintContext(args) : null;
-    const context = requestContext(args, branchContext?.memory ?? null);
+    // The normal context contains every field required by a branch hint.
+    // Keep the fallback for a status-5 request with no usable output area.
+    const hintStarted = timing && branchHints ? performance.now() : 0;
+    const firstContext = indexedHints ? requestContext(args) : null;
+    const branchContext = branchHints
+      ? (indexedHints && firstContext ? firstContext : requestBranchHintContext(args)) : null;
+    const context = indexedHints ? firstContext : requestContext(args, branchContext?.memory ?? null);
+    if (timing && branchHints) {
+      ++timing.hintContextCalls;
+      timing.hintContextMs += performance.now() - hintStarted;
+    }
     if (branchHints) {
       if (branchContext) {
+        const lookupStarted = timing ? performance.now() : 0;
         const branchHit = tryBranchHint(branchContext);
+        if (timing) { ++timing.hintLookupCalls; timing.hintLookupMs += performance.now() - lookupStarted; }
         if (branchHit !== false) return branchHit;
         ++branchHintMisses;
       } else {
@@ -418,7 +445,8 @@ export function createLinkedMemo(imports, getMemory, {
     if (branchHints && branchInputStillCurrent && returnedLength(status) === 5) {
       const requestedPage = guestPc(pendingBranchPage);
       if (requestedPage !== null && requestedPage > 0n && (requestedPage & 4095n) === 0n) {
-        insertEntry(branchHintKey(branchContext), 'branch-hint', branchContext,
+        const key = indexedHints ? {} : branchHintKey(branchContext);
+        insertEntry(key, 'branch-hint', branchContext,
           branchInputCopy, new Uint8Array(0), 0, 0, null, null, requestedPage);
       }
     }
@@ -536,6 +564,7 @@ export function createLinkedMemo(imports, getMemory, {
     get twoPageMisses() { return twoPageMisses; },
     get twoPageBypasses() { return twoPageBypasses; },
     get branchHintsEnabled() { return branchHints; },
+    get indexedHintsEnabled() { return indexedHints; },
     get branchHintEntries() { return branchHintEntryCount; },
     get branchHintHits() { return branchHintHits; },
     get branchHintMisses() { return branchHintMisses; },
@@ -552,6 +581,7 @@ export function createLinkedMemo(imports, getMemory, {
     get maxPayloadBytes() { return maxPayloadBytes; },
     clear() {
       entries.clear();
+      hintByPC?.clear();
       lruHead = null;
       lruTail = null;
       payloadBytes = 0;
