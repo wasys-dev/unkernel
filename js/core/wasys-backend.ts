@@ -33,6 +33,10 @@ export interface WafexRuntime {
 	linkedPC?: "shadow" | "replay" | "replay-fast" | "replay-fast-hints" | "replay-indexed-hints" | "replay-offset-observe";
 	/** Collect phase timings for a separate diagnostic run. */
 	linkedPCTiming?: boolean;
+	/** Experimental per-VM cap for owned translation payloads. */
+	linkedBudgetMiB?: 8 | 32 | 64;
+	/** Bounded CI-only observation of actual emitted Wasm bytes. */
+	observeWasmOutputs?: boolean;
 }
 
 export interface WasysBackendOptions {
@@ -225,11 +229,12 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		inlineTlb: false,
 		tailChaining: true,
 		mem32Table32: true,
+		observeWasmOutputs: pair?.observeWasmOutputs ?? false,
 	});
 
 	const execution = pair ? policy.createExecution(pair.mode, compiler,
 		snapshotCompilerMod.createSnapshotImports, () => memory, () => kernelRef?.exports,
-		{linkedPC: pair.linkedPC, linkedPCTiming: pair.linkedPCTiming}) : null;
+		{linkedPC: pair.linkedPC, linkedPCTiming: pair.linkedPCTiming, linkedBudgetMiB: pair.linkedBudgetMiB}) : null;
 	const compileImports = execution?.imports ?? snapshotCompilerMod.createSnapshotImports(compiler, () => memory);
 	const prevExtra = optsRec.extraImports as ((imports: Record<string, Record<string, unknown>>, kernel: unknown) => void) | undefined;
 	const extraImports = (imports: Record<string, Record<string, unknown>>, kernel: unknown) => {
@@ -255,6 +260,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 	let finalizeError: Error | null = null;
 	let compilerClosedClean = false;
 	let slotStats: { active: number; installed: number; released: number } | null = null;
+	let finalWasmOutputStats: unknown = null;
 	const finalize = () => {
 		if (finalized) {
 			if (finalizeError) throw finalizeError;
@@ -296,6 +302,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			errors.push("Execution cache release failed: " + String(e));
 		}
 		try {
+			if (pair?.observeWasmOutputs) finalWasmOutputStats = compiler.getWasmOutputStats();
 			compiler.close();
 			compilerClosedClean = true;
 		} catch (e) {
@@ -332,6 +339,9 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 			configurable: true,
 			enumerable: true,
 			get: () => compilerClosedClean,
+		});
+		if (pair?.observeWasmOutputs) Object.defineProperty(rec, "wasmOutputStats", {
+			get: () => finalized ? finalWasmOutputStats : compiler.getWasmOutputStats(),
 		});
 		Object.defineProperty(rec, "slotStats", {
 			configurable: true,

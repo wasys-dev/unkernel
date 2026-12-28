@@ -17,6 +17,7 @@ function randomFillSync(target) {
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
 import {compileOwnedSnapshot} from './owned-snapshot.mjs';
+import {createWasmOutputObserver} from './wasm-output-observer.mjs';
 
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
@@ -57,6 +58,14 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
     hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,branchPage=false,
     collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true}={}) {
+  assert(typeof observeWasmOutputs === 'boolean');
+  const outputObserver = observeWasmOutputs ? createWasmOutputObserver() : null;
+  let observeCurrent = false, observedInput = null, observedStage = null, observerErrors = 0;
+  // Observation must never affect a compiler result or a staged page.
+  function observeSafely(fn) {
+    if (observerErrors) return;
+    try { fn(); } catch { ++observerErrors; }
+  }
   assert(['external','software','none'].includes(memoryProvider));
   assert(['strict','general'].includes(externalProfile));
   assert(typeof mem32Table32 === 'boolean');
@@ -210,7 +219,9 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
           (wantHoistFastMem?0x400:0) | (wantElideBudget?0x800:0) | (wantMultiblock?0x1000:0) | (wantInlineTlb?0x2000:0) | (wantCompat32?0x4000:0) |
           (!trackOperations?0x8000:0) | (wantBranchPage?0x01000000:0) | (requestPC?0x02000000:0);
         [count,pages,input.length,mode].forEach((v,i)=>view().setUint32(a+8+4*i,v,true));
-        bytes(a+24,input.length).set(input);
+        const target = bytes(a+24,input.length);
+        target.set(input);
+        if (observeCurrent) observeSafely(() => { observedInput = new Uint8Array(target); });
       },
       result(ptr,len,decoded,blocks,ops,reads) {
         assert(received && !result);
@@ -311,6 +322,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       received=false;
       coldDecline=undefined;
       busy=true;
+      observeCurrent = Boolean(outputObserver && !coldTrial && !observerErrors);
+      observedInput = null;
       let inWasm = true;
       try {
         const status=coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
@@ -391,12 +404,20 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         }
         const block=hasMemory ? adaptMemoryBlock(result.block,pages,sharedMemory,{general:generalExternal,tailChaining:wantTailChain,mem32Table32:wantMem32})
                            : adaptRegisterBlock(result.block,pages);
+        let exitOffset;
         if (linkedPC) {
-          const exitOffset = e.WafexGetLinkedPCOffsetV1();
+          exitOffset = e.WafexGetLinkedPCOffsetV1();
           assert(typeof exitOffset === 'bigint' && exitOffset >= -4095n && exitOffset <= 4095n);
-          return {block, telemetry:result.telemetry, exitOffset};
         }
-        return {block,telemetry:result.telemetry};
+        if (observeCurrent && observedInput) observeSafely(() => {
+          const flags = Number(tailChaining) | Number(callMem32) << 1 |
+            Number(callHoist) << 2 | Number(callElideBudget) << 3 |
+            Number(callMultiblock) << 4 | Number(callInlineTlb) << 5 |
+            Number(callCompat32) << 6 | Number(callBranchPage) << 7 | Number(linkedPC) << 8;
+          outputObserver.record({pc:address, input:observedInput, limit, pages:memoryPages,
+            flags, stage:callBranchPage ? observedStage : null, wasm:block});
+        });
+        return linkedPC ? {block, telemetry:result.telemetry, exitOffset} : {block,telemetry:result.telemetry};
       } catch (err) {
         if (inWasm || err instanceof WebAssembly.RuntimeError) {
           closed=true; // A trapped or aborted compiler must not be reused.
@@ -404,6 +425,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         throw err;
       } finally {
         busy=false;
+        observeCurrent=false;
+        observedInput=null;
         wantTailChain=false;
         wantBranchPage=false;
         requestPC=false;
@@ -413,8 +436,13 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         coldDecline=undefined;
       }
     },
+    getWasmOutputStats() {
+      return outputObserver ? {...outputObserver.snapshot(), observerErrors} : null;
+    },
     close() {
       assert(!busy);
+      outputObserver?.clear();
+      observedStage=null;
       if (!closed) {
         closed=true;
         e.WafexCloseCompiler();
@@ -430,7 +458,11 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       assert(pageBytes instanceof Uint8Array && pageBytes.length > 0 && pageBytes.length <= 4096);
       const ptr = Number(e.WafexBranchPageControl(1, pageBase, pageBytes.length));
       assert(ptr > 0, 'WafexBranchPageControl(stage) rejected page2');
-      bytes(ptr, pageBytes.length).set(pageBytes);
+      const target = bytes(ptr, pageBytes.length);
+      target.set(pageBytes);
+      if (outputObserver) observeSafely(() => {
+        observedStage = {base:pageBase, bytes:new Uint8Array(target)};
+      });
     },
     getUsedBranchPage() {
       if (closed || typeof e.WafexBranchPageControl !== 'function') return 0n;
@@ -442,6 +474,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       return {minOffset:Number(packed>>32n),length:Number(packed&0xffffffffn)};
     },
     clearBranchPage() {
+      observedStage=null;
       if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
     }
   };
