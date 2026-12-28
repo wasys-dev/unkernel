@@ -52,6 +52,31 @@ function configurePreRACi(exports) {
   return readStats;
 }
 
+// CI-only timing buckets describe actual calls to the Wasm compiler, not
+// bridge attempts or memo hits. Pre-RA evidence is sampled outside the timer.
+const WASM_TIMING_BUCKETS = Object.freeze([
+  'preRAShortCircuit', 'preRADeclinedPostRACir', 'preRADeclinedNeedsJit', 'jit', 'unknown',
+]);
+
+function wasmTimingNow() {
+  try {
+    const now = globalThis.performance?.now?.() ?? Date.now();
+    return Number.isFinite(now) ? now : null;
+  } catch { return null; }
+}
+
+function classifyWasmTiming(coldTrial, coldProbe, status, before, after) {
+  if (!coldTrial) return status === 0 ? 'jit' : 'unknown';
+  if (!before || !after) return 'unknown';
+  const hits = after.hits - before.hits;
+  const declines = after.declines - before.declines;
+  if (status === 6 && hits === 1n && declines === 0n) return 'preRAShortCircuit';
+  if (status === 6 && hits === 0n && declines === 1n) return 'preRADeclinedPostRACir';
+  if (coldProbe && status === 7 && hits === 0n && declines === 1n) return 'preRADeclinedNeedsJit';
+  // Includes retries, traps, absent evidence and modes with Pre-RA disabled.
+  return 'unknown';
+}
+
 // CI-only diagnostics. No input bytes or addresses are included in snapshots.
 const PAIRING_FIELDS = Object.freeze([
   'pc', 'inputLength', 'bytes', 'limit', 'memoryPages', 'multiblock', 'tailChaining',
@@ -345,6 +370,42 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__libc_start_init();
   e.__wasm_call_ctors();
   const readPreRAColdStats = configurePreRACi(e);
+  // Opt-in CI instrumentation only. No additional Stats calls when disabled.
+  const wasmTimingEnabled = typeof process !== 'undefined' &&
+    process.env?.WAFEX_CI_WASM_COMPILE_TIMING === '1';
+  const wasmTiming = wasmTimingEnabled ? Object.fromEntries(
+    WASM_TIMING_BUCKETS.map(name => [name, {calls:0, timedCalls:0, elapsedMs:0}])) : null;
+  function readWasmPreRAEvidence() {
+    try {
+      // Slots 0 and 1 are the existing export-hit and export-decline counters.
+      const hits = e.WafexPreRAColdStats(0), declines = e.WafexPreRAColdStats(1);
+      return typeof hits === 'bigint' && typeof declines === 'bigint' &&
+        hits >= 0n && declines >= 0n ? {hits, declines} : null;
+    } catch { return null; }
+  }
+  function timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected) {
+    const before = coldTrial ? readWasmPreRAEvidence() : null;
+    let status;
+    const started = wasmTimingNow();
+    try {
+      status = coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
+        ? e.WafexCompileSnapshot(0x4d430001)
+        : e.WafexCompileSnapshot();
+      return status;
+    } finally {
+      // Stop timing before the diagnostic Wasm calls. Do not query a
+      // potentially trapped instance after an exception.
+      const ended = wasmTimingNow();
+      const after = coldTrial && status !== undefined ? readWasmPreRAEvidence() : null;
+      const name = classifyWasmTiming(coldTrial, coldProbe, status, before, after);
+      const bucket = wasmTiming[name];
+      bucket.calls++;
+      if (started !== null && ended !== null && ended >= started) {
+        bucket.timedCalls++;
+        bucket.elapsedMs += ended - started;
+      }
+    }
+  }
   onReady?.(e,memory);
   const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
     e.WafexCompileSnapshot.length===1;
@@ -427,7 +488,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       busy=true;
       let inWasm = true;
       try {
-        const status=coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
+        const status=wasmTiming ? timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected)
+          : coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
           ? e.WafexCompileSnapshot(0x4d430001)
           : e.WafexCompileSnapshot();
         // The compiler consumes staged page 2 on a completed request.
@@ -536,6 +598,11 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
     getPreRAColdStats() {
       return readPreRAColdStats();
     },
+    ...(wasmTiming ? {
+      getWasmCompileTiming() {
+        return Object.fromEntries(WASM_TIMING_BUCKETS.map(name => [name, {...wasmTiming[name]}]));
+      },
+    } : {}),
     ...(pairingEnabled ? {
       // The bridge owns this input and clears it in finally before returning
       // to the guest. No input copy is retained between calls.
