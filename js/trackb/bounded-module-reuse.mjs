@@ -39,7 +39,9 @@ export function createBoundedModuleReuse({
   maxEntries = HARD_MAX_ENTRIES,
   maxBytes = HARD_MAX_BYTES,
   maxSingleBytes = HARD_MAX_SINGLE_BYTES,
+  protectHot = false,
 } = {}) {
+  if (typeof protectHot !== 'boolean') throw new TypeError('protectHot must be a boolean');
   maxEntries = positiveLimit(maxEntries, 'maxEntries', HARD_MAX_ENTRIES);
   maxBytes = positiveLimit(maxBytes, 'maxBytes', HARD_MAX_BYTES);
   maxSingleBytes = positiveLimit(maxSingleBytes, 'maxSingleBytes', HARD_MAX_SINGLE_BYTES);
@@ -48,12 +50,15 @@ export function createBoundedModuleReuse({
 
   const buckets = new Map();
   const lru = new Map();
+  const hot = protectHot ? new Set() : null;
+  let hotBytes = 0;
   // Snapshot shared or unaligned input once. Scratch stays local to this
   // synchronous lookup; only misses need storage that outlives the call.
   const scratch = new Uint8Array(maxSingleBytes);
   const words = new Uint32Array(scratch.buffer, 0, maxSingleBytes >>> 2);
   const stats = {
     enabled: true,
+    protectHot,
     lookups: 0,
     hits: 0,
     misses: 0,
@@ -77,8 +82,22 @@ export function createBoundedModuleReuse({
   };
 
   function touch(entry) {
-    lru.delete(entry);
-    lru.set(entry, true);
+    if (!hot) {
+      lru.delete(entry);
+      lru.set(entry, true);
+      return;
+    }
+    // Admit once to probation. A validated repeat earns protected space,
+    // leaving at least 1/8 of both budgets available for a changing workload.
+    if (lru.delete(entry)) hotBytes += entry.bytes.length;
+    else hot.delete(entry);
+    hot.add(entry);
+    while (hot.size > maxEntries * 7/8 || hotBytes > maxBytes * 7/8) {
+      const oldest = hot.values().next().value;
+      hot.delete(oldest);
+      hotBytes -= oldest.bytes.length;
+      lru.set(oldest, true);
+    }
   }
 
   function lookup(input) {
@@ -125,9 +144,12 @@ export function createBoundedModuleReuse({
   }
 
   function evictOldest() {
-    const entry = lru.keys().next().value;
+    const entry = lru.keys().next().value ?? hot?.values().next().value;
     if (!entry) return false;
-    lru.delete(entry);
+    if (!lru.delete(entry)) {
+      hot.delete(entry);
+      hotBytes -= entry.bytes.length;
+    }
     const bucket = buckets.get(entry.hash);
     bucket?.delete(entry);
     if (bucket?.size === 0) buckets.delete(entry.hash);
@@ -152,7 +174,7 @@ export function createBoundedModuleReuse({
       touch(entry);
       return false;
     }
-    while (lru.size >= maxEntries || stats.bytes + bytes.byteLength > maxBytes)
+    while (stats.entries >= maxEntries || stats.bytes + bytes.byteLength > maxBytes)
       if (!evictOldest()) return false;
     bucket = buckets.get(hash);
     if (!bucket) buckets.set(hash, bucket = new Set());
@@ -169,10 +191,12 @@ export function createBoundedModuleReuse({
   }
 
   function clear() {
-    stats.clearedEntries += lru.size;
+    stats.clearedEntries += stats.entries;
     ++stats.clears;
     buckets.clear();
     lru.clear();
+    hot?.clear();
+    hotBytes = 0;
     scratch.fill(0);
     stats.entries = 0;
     stats.bytes = 0;

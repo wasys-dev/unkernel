@@ -106,6 +106,31 @@ test('LRU eviction enforces both configured caps and refreshes a hit', () => {
   assert.throws(() => createBoundedModuleReuse({maxEntries: 2049}), RangeError);
 });
 
+test('hot modules survive scans but yield to a new working set', () => {
+  const size = withCustomByte(0).length;
+  for (const maxEntries of [2, 4]) {
+    const cache = createBoundedModuleReuse({maxEntries, maxBytes: 2 * size,
+      maxSingleBytes: size, protectHot: true});
+    const use = id => {
+      const ticket = cache.lookup(withCustomByte(id));
+      if (ticket.module) return ticket.module;
+      const module = cache.construct(ticket);
+      assert.ok(cache.publish(ticket, module));
+      return module;
+    };
+    const a = use(0);
+    for (let i = 0; i < 10; ++i) assert.equal(use(0), a);
+    for (let i = 1; i <= 3; ++i) use(i);
+    assert.equal(use(0), a);
+    for (let i = 4; i <= 15; ++i) assert.equal(use(i), use(i));
+    assert.notEqual(use(0), a);
+    assert.equal(cache.snapshot().peakEntries, 2);
+    assert.equal(cache.snapshot().peakBytes, 2 * size);
+    cache.clear();
+    assert.equal(cache.snapshot().bytes, 0);
+  }
+});
+
 test('shared input, intervening lookups and every tail length preserve exact miss tickets', () => {
   const cache = createBoundedModuleReuse({maxSingleBytes: 63});
   const storage = new SharedArrayBuffer(80);

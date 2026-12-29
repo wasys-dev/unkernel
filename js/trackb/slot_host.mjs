@@ -50,7 +50,7 @@ import {createBoundedInstanceReuse} from './instance-reuse.mjs';
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false} = {}) {
+  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false, protectHot = false} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   if (typeof allowModuleReuse !== 'boolean')
@@ -93,7 +93,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
                            fastInstantiate, validateImports, moduleReuse, allowModuleReuse,
-                           allowInstanceReuse, maxIdleInstances, resetMIC});
+                           allowInstanceReuse, maxIdleInstances, resetMIC, protectHot});
     host.collected = collected;
     return host;
   };
@@ -183,7 +183,7 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false}) {
+  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false, protectHot = false}) {
   if (typeof allowModuleReuse !== 'boolean')
     throw new TypeError('allowModuleReuse must be a boolean when provided');
   if (allowModuleReuse && moduleReuse !== undefined)
@@ -193,7 +193,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   if (allowInstanceReuse && !allowModuleReuse)
     throw new TypeError('allowInstanceReuse requires allowModuleReuse');
   const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
-  const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse() : null;
+  const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse({protectHot}) : null;
   const instanceHost = allowInstanceReuse ? createBoundedInstanceReuse({
     maxEntries:maxIdleInstances,
     boundTailTable:resetMIC === true && tailChaining && table instanceof WebAssembly.Table &&

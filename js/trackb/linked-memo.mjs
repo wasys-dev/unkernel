@@ -61,6 +61,7 @@ export function createLinkedMemo(imports, getMemory, {
   shortBlocks = false,
   singleStepExactBytes = false,
   trackMissBreakdown = false,
+  protectHot = false,
   maxTrackedPcs = 65536,
 } = {}) {
   if (!imports || typeof imports.compile_snapshot !== 'function') {
@@ -71,6 +72,7 @@ export function createLinkedMemo(imports, getMemory, {
   if (typeof branchHints !== 'boolean') throw new TypeError('branchHints must be a boolean');
   if (branchHints && !twoPage) throw new TypeError('branchHints requires twoPage:true');
   if (typeof expanded !== 'boolean') throw new TypeError('expanded must be a boolean');
+  if (typeof protectHot !== 'boolean') throw new TypeError('protectHot must be a boolean');
   if (typeof shortBlocks !== 'boolean') throw new TypeError('shortBlocks must be a boolean');
   if (typeof singleStepExactBytes !== 'boolean')
     throw new TypeError('singleStepExactBytes must be a boolean');
@@ -96,8 +98,10 @@ export function createLinkedMemo(imports, getMemory, {
     throw new TypeError('branchHints requires get_requested_branch_page');
   }
   const entries = new Map();
-  let lruHead = null;
-  let lruTail = null;
+  const probation = {head:null, tail:null};
+  const hot = {head:null, tail:null};
+  let hotCount = 0;
+  let hotBytes = 0;
   let payloadBytes = 0;
   let hits = 0;
   let misses = 0;
@@ -308,36 +312,60 @@ export function createLinkedMemo(imports, getMemory, {
     return {...context, pageBase, pagePtr, pageLength, flags, page};
   }
 
-  function touch(entry) {
-    if (entry === lruTail) return;
+  function unlink(entry) {
+    const queue = entry.queue;
     if (entry.prev) entry.prev.next = entry.next;
-    else lruHead = entry.next;
+    else queue.head = entry.next;
     if (entry.next) entry.next.prev = entry.prev;
-    entry.prev = lruTail;
+    else queue.tail = entry.prev;
+    if (queue === hot) {
+      --hotCount;
+      hotBytes -= entry.payloadBytes;
+    }
+    entry.prev = null;
     entry.next = null;
-    if (lruTail) lruTail.next = entry;
-    else lruHead = entry;
-    lruTail = entry;
+  }
+
+  function append(entry, queue) {
+    entry.queue = queue;
+    entry.prev = queue.tail;
+    if (queue.tail) queue.tail.next = entry;
+    else queue.head = entry;
+    queue.tail = entry;
+    if (queue === hot) {
+      ++hotCount;
+      hotBytes += entry.payloadBytes;
+    }
+  }
+
+  function touch(entry) {
+    const target = protectHot ? hot : probation;
+    if (entry === target.tail) return;
+    unlink(entry);
+    append(entry, target);
+    // Keep at least a quarter of both limits for probationary entries.
+    // Demotion preserves the owned snapshots and never changes their keys.
+    while (hotCount > maxEntries * 3/4 || hotBytes > maxPayloadBytes * 3/4) {
+      const oldest = hot.head;
+      unlink(oldest);
+      append(oldest, probation);
+    }
   }
 
   function removeEntry(key) {
     const entry = entries.get(key);
     if (!entry) return;
     entries.delete(key);
-    if (entry.prev) entry.prev.next = entry.next;
-    else lruHead = entry.next;
-    if (entry.next) entry.next.prev = entry.prev;
-    else lruTail = entry.prev;
-    entry.prev = null;
-    entry.next = null;
+    unlink(entry);
     payloadBytes -= entry.payloadBytes;
     if (entry.kind === 'two-page') --twoPageEntryCount;
     if (entry.kind === 'branch-hint') --branchHintEntryCount;
   }
 
   function evictOldest() {
-    if (!lruHead) return false;
-    removeEntry(lruHead.key);
+    const oldest = probation.head ?? hot.head;
+    if (!oldest) return false;
+    removeEntry(oldest.key);
     ++capacityEvictions;
     return true;
   }
@@ -441,13 +469,12 @@ export function createLinkedMemo(imports, getMemory, {
       } : {}),
       ...(kind === 'branch-hint' ? {requestedPage} : {}),
       payloadBytes: payload,
-      prev: lruTail,
+      queue: probation,
+      prev: null,
       next: null,
     };
     entries.set(key, entry);
-    if (lruTail) lruTail.next = entry;
-    else lruHead = entry;
-    lruTail = entry;
+    append(entry, probation);
     payloadBytes += payload;
     if (kind === 'two-page') ++twoPageEntryCount;
     if (kind === 'branch-hint') ++branchHintEntryCount;
@@ -628,13 +655,14 @@ export function createLinkedMemo(imports, getMemory, {
     get missBreakdownEnabled() { return trackMissBreakdown; },
     get missBreakdown() { return {...missBreakdown}; },
     get expandedEnabled() { return expanded; },
+    get protectHot() { return protectHot; },
     get maxEntries() { return maxEntries; },
     get maxPayloadBytes() { return maxPayloadBytes; },
     resetMissBreakdown,
     clear() {
       entries.clear();
-      lruHead = null;
-      lruTail = null;
+      probation.head = probation.tail = hot.head = hot.tail = null;
+      hotCount = hotBytes = 0;
       payloadBytes = 0;
       twoPageEntryCount = 0;
       branchHintEntryCount = 0;

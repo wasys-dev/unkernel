@@ -431,6 +431,23 @@ assert.equal(mock.compiles, beforeLruProbe, 'recently touched PC should remain i
 assert.equal(compile(imports, {pc:lruBase + 4n}), MODULE.byteLength);
 assert.equal(mock.compiles, beforeLruProbe + 1, 'least recently used PC should be recompiled');
 
+// Only validated hits earn second chances. Mutation at the same PC must miss.
+{
+  const hotMock = mockImports();
+  const segmented = createLinkedMemo(hotMock.imports, () => memory, {protectHot:true});
+  const pc = 0x300000n;
+  for (let i = 0; i < 5; ++i) compile(segmented.imports, {pc});
+  for (let i = 1; i <= 4096; ++i) compile(segmented.imports, {pc:pc + BigInt(i) * 4n});
+  const before = hotMock.compiles;
+  compile(segmented.imports, {pc});
+  assert.equal(hotMock.compiles, before);
+  compile(segmented.imports, {pc, bytes:Uint8Array.of(1, 2, 3, 9)});
+  assert.equal(hotMock.compiles, before + 1);
+  assert.equal(segmented.snapshot.entries, 4096);
+  segmented.snapshot.clear();
+  assert.equal(segmented.snapshot.bytes, 0);
+}
+
 // Buffer.compare accepts shared-memory views and preserves their bounds.
 const sharedMemory = new WebAssembly.Memory({initial:2, maximum:4, shared:true});
 const sharedMock = mockImports(sharedMemory);
