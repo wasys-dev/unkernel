@@ -59,7 +59,10 @@ for (const count of [1, 7, 32]) test('reset ' + count + ' private MIC cells only
     assert.equal(host.install(0)(), 0n);
     host.free(0);
   }
+  assert.equal(host.stats().deferredAudits, 1);
+  assert.equal(host.stats().micCandidates, 0);
   const first = host.install(0);
+  assert.equal(host.stats().micCandidates, 1);
   assert.equal(first(), 0n);
   const second = host.install(1);
   assert.notEqual(first, second);

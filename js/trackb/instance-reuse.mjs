@@ -236,7 +236,7 @@ function micPlan(bytes, module, state, sharedMemory, boundTailTable) {
     }
   }
   if (!start) return null;
-  return {bytes, start, end, count, uses: 0};
+  return {bytes, start, end, count};
 }
 
 function withMicExports({bytes, start, end, count}) {
@@ -264,12 +264,14 @@ function withMicExports({bytes, start, end, count}) {
 export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, boundTailTable = false} = {}) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 4096)
     throw new RangeError('maxEntries must be an integer from 1 to 4096');
-  const idle = new Map();
-  const lru = new Map();
+  // One idle instance per module. The verdict doubles as the list node,
+  // so a hot free/acquire cycle needs no Map deletion or reinsertion.
+  let oldest = null;
+  let newest = null;
   let verdicts = new WeakMap();
   const cells = new WeakMap();
   const stats = {
-    micCandidates: 0, micPromotions: 0, micResetHits: 0, micFailures: 0,
+    deferredAudits: 0, micCandidates: 0, micPromotions: 0, micResetHits: 0, micFailures: 0,
     enabled: true, maxEntries, entries: 0, peakEntries: 0, hits: 0, misses: 0,
     evictions: 0, auditedSafe: 0, skippedUnsafe: 0, mutablePrivateGlobals: 0,
     mutablePrivateGlobalCount: 0, mutableImportedGlobalCount: 0,
@@ -279,6 +281,19 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, 
 
   function verdict(module, bytes, sharedMemory, owned) {
     let state = verdicts.get(module);
+    // During the trial, do not parse or reflect on the long tail of
+    // one-use modules. The cache already owns this exact miss snapshot.
+    if (resetMIC && !state && owned) {
+      state = {pending:bytes, uses:0};
+      verdicts.set(module, state);
+      ++stats.deferredAudits;
+    }
+    if (state?.pending) {
+      if (++state.uses < 4) return state;
+      bytes = state.pending;
+      owned = true;
+      state = null;
+    }
     if (!state) {
       state = inspectInstanceReuse(bytes, module, sharedMemory);
       // Only the original private miss ticket is tied to the compiled
@@ -288,6 +303,7 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, 
         state.mic = micPlan(bytes, module, state, sharedMemory, boundTailTable);
         if (state.mic) ++stats.micCandidates;
       }
+      state.prev = state.next = state.idle = null;
       verdicts.set(module, state);
       if (state.safe) ++stats.auditedSafe;
       else if (!state.mic) {
@@ -306,15 +322,23 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, 
     return state;
   }
 
+  function remove(state) {
+    const instance = state.idle;
+    if (state.prev) state.prev.next = state.next;
+    else oldest = state.next;
+    if (state.next) state.next.prev = state.prev;
+    else newest = state.prev;
+    state.prev = state.next = state.idle = null;
+    --stats.entries;
+    return instance;
+  }
+
   function acquire(module, bytes, sharedMemory, instantiate, owned = false) {
     if (typeof instantiate !== 'function') throw new TypeError('instantiate must be a function');
     const state = verdict(module, bytes, sharedMemory, owned);
     if (!state.safe && !state.mic) return instantiate(module);
-    if (idle.has(module)) {
-      const instance = idle.get(module);
-      idle.delete(module);
-      lru.delete(module);
-      --stats.entries;
+    if (state.idle) {
+      const instance = remove(state);
       const globals = cells.get(instance);
       if (globals) {
         for (let i = 0; i < globals.length; ++i) globals[i].value = MIC_INIT;
@@ -325,9 +349,7 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, 
     }
     ++stats.misses;
     const plan = state.mic;
-    // Keep cold blocks on the normal path. Only specialize a repeatedly
-    // installed module, and keep the derived module local to this host.
-    if (plan && ++plan.uses >= 4) {
+    if (plan) {
       try {
         if (!plan.compiled) {
           plan.compiled = withMicExports(plan);
@@ -353,28 +375,27 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, 
   }
 
   function release(module, instance) {
-    if ((!verdicts.get(module)?.safe && !cells.has(instance)) || idle.has(module)) return false;
-    while (idle.size >= maxEntries) {
-      const oldest = lru.keys().next().value;
-      if (!oldest) return false;
-      idle.delete(oldest);
-      lru.delete(oldest);
-      --stats.entries;
+    const state = verdicts.get(module);
+    if (!state || state.idle || (!state.safe && (!state.mic || !cells.has(instance)))) return false;
+    if (stats.entries >= maxEntries) {
+      remove(oldest);
       ++stats.evictions;
     }
-    idle.set(module, instance);
-    lru.set(module, true);
+    state.idle = instance;
+    state.prev = newest;
+    if (newest) newest.next = state;
+    else oldest = state;
+    newest = state;
     ++stats.entries;
     stats.peakEntries = Math.max(stats.peakEntries, stats.entries);
     return true;
   }
 
   function clear() {
-    stats.clearedEntries += idle.size;
+    stats.clearedEntries += stats.entries;
     ++stats.clears;
-    idle.clear();
+    oldest = newest = null;
     verdicts = new WeakMap();
-    lru.clear();
     stats.entries = 0;
   }
 
