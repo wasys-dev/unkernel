@@ -17,126 +17,6 @@ function randomFillSync(target) {
 }
 import {adaptRegisterBlock, adaptMemoryBlock} from './snapshot-block.mjs';
 
-// CI experiment only: 3 = Pre-RA + reuse, 1 = Pre-RA only, 0 = off.
-const PRE_RA_CI_MODE = 3;
-const PRE_RA_STAT_NAMES = Object.freeze([
-  'exportHits', 'exportDeclines', 'totalRARuns', 'totalFrontendDecodes',
-  'reuseStores', 'reuseHits', 'reuseRejects', 'reuseInvalidations',
-]);
-
-function configurePreRACi(exports) {
-  const control = exports.WafexPreRAColdControl;
-  const stats = exports.WafexPreRAColdStats;
-  assert(typeof control === 'function' && control.length === 2 &&
-    typeof stats === 'function' && stats.length === 1,
-    'Pre-RA CI experiment requires WafexPreRAColdControl(op, val) and WafexPreRAColdStats(slot)');
-  assert([0, 1, 3].includes(PRE_RA_CI_MODE), 'invalid Pre-RA CI mode');
-  assert(control(0, 0n) === 0n, 'Pre-RA must default to OFF');
-  const mode = BigInt(PRE_RA_CI_MODE);
-  assert(control(1, mode) === mode && control(0, 0n) === mode,
-    'Pre-RA mode query mismatch');
-  assert(control(2, 0n) === 0n, 'Pre-RA stats reset rejected');
-  // Slots 0..7 are the public experimental contract. Do not probe other slots.
-  const readStats = () => {
-    const result = {mode:PRE_RA_CI_MODE};
-    for (let slot=0; slot<PRE_RA_STAT_NAMES.length; ++slot) {
-      const value = stats(slot);
-      assert(typeof value === 'bigint' && value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER),
-        'invalid Pre-RA stats slot ' + slot);
-      result[PRE_RA_STAT_NAMES[slot]] = Number(value);
-    }
-    return result;
-  };
-  const reset = readStats();
-  assert(PRE_RA_STAT_NAMES.every(name => reset[name] === 0), 'Pre-RA stats did not reset');
-  return readStats;
-}
-
-// CI-only timing buckets describe actual calls to the Wasm compiler, not
-// bridge attempts or memo hits. Pre-RA evidence is sampled outside the timer.
-const WASM_TIMING_BUCKETS = Object.freeze([
-  'preRAShortCircuit', 'preRADeclinedPostRACir', 'preRADeclinedNeedsJit', 'jit', 'unknown',
-]);
-
-function wasmTimingNow() {
-  try {
-    const now = globalThis.performance?.now?.() ?? Date.now();
-    return Number.isFinite(now) ? now : null;
-  } catch { return null; }
-}
-
-function classifyWasmTiming(coldTrial, coldProbe, status, before, after) {
-  if (!coldTrial) return status === 0 ? 'jit' : 'unknown';
-  if (!before || !after) return 'unknown';
-  const hits = after.hits - before.hits;
-  const declines = after.declines - before.declines;
-  if (status === 6 && hits === 1n && declines === 0n) return 'preRAShortCircuit';
-  if (status === 6 && hits === 0n && declines === 1n) return 'preRADeclinedPostRACir';
-  if (coldProbe && status === 7 && hits === 0n && declines === 1n) return 'preRADeclinedNeedsJit';
-  // Includes retries, traps, absent evidence and modes with Pre-RA disabled.
-  return 'unknown';
-}
-
-// CI-only diagnostics. No input bytes or addresses are included in snapshots.
-const PAIRING_FIELDS = Object.freeze([
-  'pc', 'inputLength', 'bytes', 'limit', 'memoryPages', 'multiblock', 'tailChaining',
-  'hoistFastMem', 'inlineTlb', 'mem32Table32', 'elideStraightlineBudgetCheck',
-  'compat32', 'branchPage', 'coldReadOnly', 'twoPage', 'twoPageBase',
-]);
-
-function createPairingCounts() {
-  return {
-    coldDeclines:0, pairs:0, allEqual:0, interrupted:0, uncaptured:0, uncomparable:0,
-    noLinkedCompile:0, budget:0, windowPrefix:0, content:0, budget32To64PrefixEqual:0,
-    fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {same:0, different:0}])),
-  };
-}
-
-function privatePairInput(input) {
-  return input.byteLength <= 4096 &&
-    !(typeof SharedArrayBuffer !== 'undefined' && input.buffer instanceof SharedArrayBuffer);
-}
-
-function equalPairPrefix(a, b) {
-  const length = Math.min(a.length, b.length);
-  for (let i=0; i<length; ++i) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-function comparePairing(previous, current, coldInput, input, counts) {
-  if (!privatePairInput(input)) {
-    counts.uncomparable++;
-    return;
-  }
-  counts.pairs++;
-  const prefixEqual = equalPairPrefix(coldInput, input);
-  const bytesEqual = coldInput.length === input.length && prefixEqual;
-  let allEqual = true;
-  for (const name of PAIRING_FIELDS) {
-    const same = name === 'bytes' ? bytesEqual : previous[name] === current[name];
-    counts.fields[name][same ? 'same' : 'different']++;
-    if (!same) allEqual = false;
-  }
-  if (previous.limit === 32 && current.limit === 64 && prefixEqual)
-    counts.budget32To64PrefixEqual++;
-  if (allEqual) {
-    counts.allEqual++;
-    return;
-  }
-  // Classify differences once. Address, page and memory geometry take
-  // precedence, then budget, then content or a matching shorter window.
-  // Remaining option differences are reported as "other" at snapshot time.
-  const differentGeometry = previous.pc !== current.pc ||
-    previous.memoryPages !== current.memoryPages ||
-    previous.twoPage || current.twoPage || previous.twoPageBase !== current.twoPageBase ||
-    previous.inputLength > 4096 - Number(previous.pc & 4095n) ||
-    current.inputLength > 4096 - Number(current.pc & 4095n);
-  if (differentGeometry) return;
-  if (previous.limit !== current.limit) counts.budget++;
-  else if (!prefixEqual) counts.content++;
-  else if (previous.inputLength !== current.inputLength) counts.windowPrefix++;
-}
-
 // Reject unknown operations before installation. Memory profiles admit
 // one memory op per instruction or an isolated, ordered pair (RMW,
 // memory-indirect CALL or MOVS).
@@ -174,8 +54,8 @@ export async function compileSnapshot(module, pc, input, count, pages, {dispatch
 export async function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
     memoryProvider=externalMM?'external':'none',sharedMemory=false,
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
-    hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,branchPage=false,
-    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true}={}) {
+    hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,
+    collectOperations,validateBlock,onReady,compilerMem32=false}={}) {
   assert(['external','software','none'].includes(memoryProvider));
   assert(['strict','general'].includes(externalProfile));
   assert(typeof mem32Table32 === 'boolean');
@@ -184,30 +64,19 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   assert(typeof multiblock === 'boolean');
   assert(typeof inlineTlb === 'boolean');
   assert(typeof compat32 === 'boolean');
-  assert(typeof branchPage === 'boolean');
   assert(!(elideStraightlineBudgetCheck && multiblock),
     'elideStraightlineBudgetCheck (0x0800) and multiblock (0x1000) cannot be combined');
   const hasMemory=memoryProvider!=='none';
   const generalExternal=externalProfile==='general';
   const trackOperations=collectOperations ?? !generalExternal;
-  assert(typeof collectMarkers === 'boolean');
-  assert(collectMarkers || (generalExternal && !trackOperations),
-    'collectMarkers:false requires untracked external-general mode');
-  const captureMarkers=collectMarkers;
   const checkBlockValid=validateBlock ?? !generalExternal;
   assert(typeof trackOperations === 'boolean');
   assert(typeof checkBlockValid === 'boolean');
   assert(!generalExternal || memoryProvider==='external', 'general externalProfile requires external memoryProvider');
   assert(!hasMemory || dispatch);
-  // Read once at construction; ordinary runs do no pairing or byte copies.
-  const pairingEnabled = typeof process !== 'undefined' && process.env?.WAFEX_CI_COLD_PAIRING === '1';
-  const pairingCounts = pairingEnabled ? createPairingCounts() : null;
-  let pairingPending = null, pairingPageBase = null;
-  let pairingFallbackActive = false, pairingInput = null;
-  let markers, markerCountTotal=0, markerCallbacks=0, markerBatchExpected=false, markerBatchReceived=false,
-    accessPositions, rmw, previousAccess;
+  let markers, accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
-    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=branchPage, busy=false, closed=false, requests=0;
+    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=false, busy=false, closed=false, requests=0;
   const operations = new Set();
   assert(typeof compilerMem32 === 'boolean');
   const memory = compilerMem32
@@ -217,7 +86,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const view = () => new DataView(memory.buffer);
   const bytes = (p,n) => new Uint8Array(memory.buffer,Number(p),Number(n));
   const put = (p,v) => view().setBigUint64(p,BigInt(v),true);
-  let thread = 0n, result, received = false, coldDecline;
+  let thread = 0n, result, received = false;
   const mappings = new Map();
   const decoder = new TextDecoder();
   function diagnostic(data) {
@@ -288,18 +157,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const imports = {env:{memory},linux:{syscall,get_thread_area:()=>thread},
     linux_user_poll:{poll_needed:()=>0},pilot:{
       marker(offset,isolated) {
-        markerCallbacks++;
-        if (markerBatchExpected) {
-          assert(!markerBatchReceived && Number.isInteger(offset) && offset>0 && offset<=256 &&
-            (isolated===0 || isolated===1), 'invalid aggregate marker callback');
-          markerCountTotal+=offset;
-          if (isolated) rmw=true;
-          markerBatchReceived=true;
-          return;
-        }
         if (isolated) rmw=true;
-        markerCountTotal++;
-        if (captureMarkers) markers.push(offset);
+        markers.push(offset);
       },
       operation(ptr,len) {
         if (!trackOperations) return;
@@ -339,28 +198,13 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       result(ptr,len,decoded,blocks,ops,reads) {
         assert(received && !result);
         result = {block:bytes(ptr,len).slice(),telemetry:{decoded,blocks,ops,reads,postRA:true}};
-      },
-      decline(reasonPtr,reasonLen,opPtr,opLen) {
-        assert(coldDecline === undefined, 'cold decline may be reported only once');
-        function readIdentifier(ptr,len,required) {
-          const n=Number(len);
-          if (!Number.isSafeInteger(n) || n<0 || n>47) return required?'other':'';
-          const raw=bytes(Number(ptr),n);
-          let value='';
-          for (const c of raw) {
-            if (!((c>=0x30 && c<=0x39) || (c>=0x41 && c<=0x5a) ||
-                  (c>=0x61 && c<=0x7a) || c===0x5f)) return required?'other':'';
-            value+=String.fromCharCode(c);
-          }
-          return value || (required?'unknown':'');
-        }
-        coldDecline={rejectReason:readIdentifier(reasonPtr,reasonLen,true),
-          rejectOpName:readIdentifier(opPtr,opLen,false)};
       }
     }};
   for (const {module:ns,name,kind} of WebAssembly.Module.imports(module)) {
     if (kind==='function') (imports[ns]??={})[name]??=()=>{throw Error('unexpected import '+ns+'.'+name)};
   }
+  // Browser main threads limit synchronous instantiation of large modules.
+  // Only startup is async. Every call from the kernel into compile() stays synchronous.
   const {exports: e}=await WebAssembly.instantiate(module,imports);
   // Match musl's wasm crt_arch startup but leave main/exit to the one-shot
   // executable. The reactor remains alive until close().
@@ -369,120 +213,21 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__init_libc(view().getBigUint64(Number(args)+24,true),view().getBigUint64(Number(args)+32,true));
   e.__libc_start_init();
   e.__wasm_call_ctors();
-  const readPreRAColdStats = configurePreRACi(e);
-  // Opt-in CI instrumentation only. No additional Stats calls when disabled.
-  const wasmTimingEnabled = typeof process !== 'undefined' &&
-    process.env?.WAFEX_CI_WASM_COMPILE_TIMING === '1';
-  const emptyTiming = () => ({calls:0, timedCalls:0, elapsedMs:0});
-  const wasmTiming = wasmTimingEnabled ? Object.fromEntries(
-    WASM_TIMING_BUCKETS.map(name => [name, emptyTiming()])) : null;
-  if (wasmTiming) {
-    // Independent partitions of jit, not additional top-level time buckets.
-    wasmTiming.jit.byFrontendReuse = {
-      consumed:emptyTiming(), notConsumed:emptyTiming(), unknown:emptyTiming(),
-    };
-    wasmTiming.jit.byLinkConfig = {
-      linked:emptyTiming(), unlinked:emptyTiming(), other:emptyTiming(),
-    };
-  }
-  function readWasmPreRAEvidence() {
-    try {
-      // Slots 0 and 1 are the existing export-hit and export-decline counters.
-      const hits = e.WafexPreRAColdStats(0), declines = e.WafexPreRAColdStats(1);
-      return typeof hits === 'bigint' && typeof declines === 'bigint' &&
-        hits >= 0n && declines >= 0n ? {hits, declines} : null;
-    } catch { return null; }
-  }
-  function readWasmReuseEvidence() {
-    try {
-      // Existing PreRA stats: RA runs, frontend decodes, successful restores.
-      // A restore alone is insufficient: its later binding can still fail.
-      const ra = e.WafexPreRAColdStats(2), decodes = e.WafexPreRAColdStats(3),
-        hits = e.WafexPreRAColdStats(5);
-      return [ra, decodes, hits].every(v => typeof v === 'bigint' && v >= 0n)
-        ? {ra, decodes, hits} : null;
-    } catch { return null; }
-  }
-  function classifyWasmReuse(status, before, after) {
-    if (status !== 0 || !before || !after) return 'unknown';
-    const ra = after.ra - before.ra, decodes = after.decodes - before.decodes,
-      hits = after.hits - before.hits;
-    // Consuming the restored IR skips both frontend decoding and RA.
-    if (hits === 1n && decodes === 0n && ra === 0n) return 'consumed';
-    if (hits === 0n && decodes > 0n && ra > 0n) return 'notConsumed';
-    return 'unknown';
-  }
-  function addTiming(bucket, started, ended) {
-    bucket.calls++;
-    if (started !== null && ended !== null && ended >= started) {
-      bucket.timedCalls++;
-      bucket.elapsedMs += ended - started;
-    }
-  }
-  function timedWasmCompile(coldTrial, coldProbe, coldReadOnly, markerBatchExpected,
-                            multiblock, tailChaining) {
-    const before = coldTrial ? readWasmPreRAEvidence() : readWasmReuseEvidence();
-    let status;
-    const started = wasmTimingNow();
-    try {
-      status = coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
-        ? e.WafexCompileSnapshot(0x4d430001)
-        : e.WafexCompileSnapshot();
-      return status;
-    } finally {
-      // Stop timing before the diagnostic Wasm calls. Do not query a
-      // potentially trapped instance after an exception.
-      const ended = wasmTimingNow();
-      const after = status === undefined ? null :
-        coldTrial ? readWasmPreRAEvidence() : readWasmReuseEvidence();
-      const name = classifyWasmTiming(coldTrial, coldProbe, status, before, after);
-      const bucket = wasmTiming[name];
-      addTiming(bucket, started, ended);
-      if (name === 'jit') {
-        const reuse = classifyWasmReuse(status, before, after);
-        // This describes requested options, not evidence that a link was emitted.
-        const link = multiblock && tailChaining ? 'linked' :
-          !multiblock && !tailChaining ? 'unlinked' : 'other';
-        addTiming(bucket.byFrontendReuse[reuse], started, ended);
-        addTiming(bucket.byLinkConfig[link], started, ended);
-      }
-    }
-  }
   onReady?.(e,memory);
-  const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
-    e.WafexCompileSnapshot.length===1;
   const api = {
-    compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
+    compile(address, snapshot, limit, memoryPages, {tailChaining=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
-      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
-      // A decline may pair only inside the bridge's synchronous linked fallback.
-      let previousPair = pairingEnabled ? pairingPending : null;
-      if (pairingEnabled) pairingPending = null;
+      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage=false}={}) {
       assert(!closed && !busy);
-      assert(typeof coldProbe === 'boolean');
-      assert(typeof coldReadOnly === 'boolean');
-      assert(!coldProbe || coldTrial === true, 'coldProbe requires coldTrial:true');
-      assert(!coldReadOnly || coldProbe === true, 'coldReadOnly requires coldProbe:true');
-      if (coldTrial) {
-        assert(typeof e.WafexTryColdSnapshot==='function' && dispatch &&
-          memoryProvider==='external' && generalExternal && captureMarkers &&
-          !callCompat32 && !tailChaining && !callMultiblock && !callBranchPage,
-          'cold trial requires an experimental compiler and immutable single-page x86-64 fixture');
-        assert(!coldProbe || typeof e.WafexProbeColdSnapshot==='function',
-          'coldProbe requires an experimental compiler with WafexProbeColdSnapshot');
-        assert(!coldReadOnly || typeof e.WafexProbeReadOnlyColdSnapshot==='function',
-          'coldReadOnly requires an experimental compiler with WafexProbeReadOnlyColdSnapshot');
-      }
       assert(typeof tailChaining === 'boolean');
       assert(typeof callMem32 === 'boolean');
       assert(typeof callHoist === 'boolean');
       assert(typeof callElideBudget === 'boolean');
       assert(typeof callMultiblock === 'boolean');
       assert(typeof callInlineTlb === 'boolean');
+      assert(typeof branchPage === 'boolean');
+      assert(!branchPage || (callMultiblock && typeof e.WafexBranchPageControl === 'function'));
       assert(typeof callCompat32 === 'boolean');
-      assert(typeof callBranchPage === 'boolean');
-      assert(!callBranchPage || (callMultiblock && hasMemory && typeof e.WafexBranchPageControl === 'function'),
-        'branchPage (0x01000000) requires multiblock, external memoryProvider, and v1.9.40+ compiler');
       assert(!callInlineTlb || callHoist, 'inlineTlb (0x2000) requires hoistFastMem (0x0400)');
       assert(!(callElideBudget && callMultiblock),
         'elideStraightlineBudgetCheck (0x0800) and multiblock (0x1000) cannot be combined');
@@ -498,79 +243,27 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         (snapshot.length<=remaining || (dispatch && limit===1 && snapshot.length<=15)));
       assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 256);
       assert(Number.isSafeInteger(memoryPages) && memoryPages > 0 && memoryPages <= 262144);
-      let pairingCurrent = null;
-      if (pairingEnabled && (previousPair || (coldTrial && coldProbe))) {
-        pairingCurrent = {
-          pc:address, inputLength:snapshot.byteLength, limit, memoryPages,
-          multiblock:callMultiblock, tailChaining, hoistFastMem:callHoist, inlineTlb:callInlineTlb,
-          mem32Table32:callMem32, elideStraightlineBudgetCheck:callElideBudget, compat32:callCompat32,
-          branchPage:callBranchPage, coldReadOnly, twoPage:pairingPageBase !== null,
-          twoPageBase:pairingPageBase,
-        };
-        if (previousPair) {
-          if (coldTrial || !pairingFallbackActive || !pairingInput) pairingCounts.interrupted++;
-          else comparePairing(previousPair, pairingCurrent, pairingInput, snapshot, pairingCounts);
-          previousPair = null; // Release the old copy before a new decline can be retained.
-        }
-      }
       pc=address; input=snapshot; count=limit; pages=memoryPages; wantTailChain=tailChaining;
-      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=callBranchPage;
+      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=branchPage;
       operations.clear();
-      markers=captureMarkers?[]:undefined;
-      markerCountTotal=0;
-      markerCallbacks=0;
-      markerBatchExpected=!captureMarkers && markerBatchProtocol;
-      markerBatchReceived=false;
+      markers=[];
       accessPositions=[];
       previousAccess=undefined;
       rmw=false;
       if (hasMemory) assert(limit <= (wantMultiblock ? 64 : 32));
       received=false;
-      coldDecline=undefined;
       busy=true;
       let inWasm = true;
       try {
-        const status=wasmTiming ? timedWasmCompile(coldTrial, coldProbe, coldReadOnly,
-          markerBatchExpected, callMultiblock, tailChaining)
-          : coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
-          ? e.WafexCompileSnapshot(0x4d430001)
-          : e.WafexCompileSnapshot();
-        // The compiler consumes staged page 2 on a completed request.
-        if (pairingEnabled) pairingPageBase = null;
-        if (status===0 || status===4 || (coldTrial && status===6) || (coldProbe && status===7)) inWasm = false;
-        if (status===0 && markerBatchExpected)
-          assert(markerBatchReceived && markerCallbacks===1,
-            'compact marker protocol did not return exactly one summary callback');
+        const status=e.WafexCompileSnapshot();
+        if (status===0 || status===4 || status===5) inWasm = false;
+        if (status===5) {
+          assert(wantBranchPage && !result);
+          return {needBranchPage:e.WafexBranchPageControl(0,0n,0)};
+        }
         if (status===4) {
           assert(dispatch && remaining<15 && input.length===remaining && !result && !operations.size);
           return {needPage:address+BigInt(remaining)};
-        }
-        if (status===5) {
-          assert(wantBranchPage && typeof e.WafexBranchPageControl === 'function' && !result);
-          return {needBranchPage:e.WafexBranchPageControl(0,0n,0)};
-        }
-        if (coldProbe && status===7) {
-          assert(!result, 'declined cold probe unexpectedly returned a Wasm module');
-          if (pairingEnabled) {
-            pairingCounts.coldDeclines++;
-            if (pairingCurrent && privatePairInput(snapshot)) {
-              // Keep metadata only. The bridge supplies its existing private
-              // input for the duration of the synchronous fallback.
-              pairingPending = pairingCurrent;
-            } else {
-              pairingCounts.uncaptured++;
-            }
-          }
-          return {coldDeclined:true,
-            rejectReason:coldDecline?.rejectReason ?? 'unknown',
-            rejectOpName:coldDecline?.rejectOpName ?? ''};
-        }
-        if (coldTrial && status===6) {
-          assert(result && result.telemetry.reads>0 && result.telemetry.ops>0 &&
-            markerCountTotal===result.telemetry.decoded && markerCountTotal>0 &&
-            markerCountTotal<=count && result.block.length >= 4 && new DataView(result.block.buffer, result.block.byteOffset).getUint32(0) === 0x43495233);
-          return {coldIR:result.block,telemetry:{...result.telemetry,markers,
-            compilerLinearBytes:memory.buffer.byteLength,request:++requests}};
         }
         assert.equal(status,0);
         assert(result && result.telemetry.reads>0);
@@ -583,23 +276,19 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
             result.telemetry.operations=Array.from(operations);
           }
           if (hasMemory) {
-            if (!wantBranchPage) assert.equal(markerCountTotal,result.telemetry.decoded);
+            // Linear marker positions do not describe non-contiguous branch targets.
+            if (!wantBranchPage) assert.equal(markers.length,result.telemetry.decoded);
             if (!generalExternal && (accessPositions[1]===0 || operations.has('MemSet') || operations.has('MemCpy') ||
                 operations.has('Break') || operations.has('Div') || operations.has('UDiv') ||
                 operations.has('WasmCheckAlignment') || operations.has('WasmX87Wait') ||
                 operations.has('WasmCheckX87PendingInvalid')))
               assert.equal(markers.length,1);
             result.telemetry.accesses=accessPositions.length;
-            if (captureMarkers) result.telemetry.markers=markers;
-            else {
-              result.telemetry.markerCount=markerCountTotal;
-              result.telemetry.markerCallbacks=markerCallbacks;
-              result.telemetry.markerProtocol=markerBatchExpected?'aggregate':'per-marker';
-            }
+            result.telemetry.markers=markers;
             result.telemetry.accessPositions=accessPositions;
           }
           if (rmw) {
-            assert(hasMemory && markerCountTotal===1 && (!trackOperations || accessPositions.length===2));
+            assert(hasMemory && markers.length===1 && (!trackOperations || accessPositions.length===2));
             if (!generalExternal) {
               assert(operations.has('AddWithFlags') || operations.has('SubWithFlags'));
               for (const name of operations) assert(rmwIR.has(name),'unsupported RMW IR: '+name);
@@ -633,101 +322,29 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         wantTailChain=false;
         wantBranchPage=false;
         input=result=undefined;
-        markerBatchExpected=false;
-        markerBatchReceived=false;
-        coldDecline=undefined;
       }
-    },
-    getPreRAColdStats() {
-      return readPreRAColdStats();
-    },
-    ...(wasmTiming ? {
-      getWasmCompileTiming() {
-        const snapshot = Object.fromEntries(WASM_TIMING_BUCKETS.map(name => [name, {...wasmTiming[name]}]));
-        for (const partition of ['byFrontendReuse', 'byLinkConfig']) {
-          snapshot.jit[partition] = Object.fromEntries(Object.entries(wasmTiming.jit[partition])
-            .map(([name, bucket]) => [name, {...bucket}]));
-        }
-        return snapshot;
-      },
-    } : {}),
-    ...(pairingEnabled ? {
-      // The bridge owns this input and clears it in finally before returning
-      // to the guest. No input copy is retained between calls.
-      beginColdPairFallback(bytes) {
-        if (!pairingPending) return false;
-        if (!(bytes instanceof Uint8Array) || !privatePairInput(bytes) ||
-            bytes.byteLength !== pairingPending.inputLength) {
-          pairingPending = null;
-          pairingCounts.uncaptured++;
-          return false;
-        }
-        pairingFallbackActive = true;
-        pairingInput = bytes;
-        return true;
-      },
-      endColdPairFallback() {
-        if (pairingPending) {
-          // The linked memo may have served the request without compiling.
-          pairingCounts.noLinkedCompile++;
-          pairingPending = null;
-        }
-        pairingInput = null;
-        pairingFallbackActive = false;
-      },
-    } : {}),
-    getColdPairingStats() {
-      if (!pairingEnabled) return null;
-      const {pairs, allEqual, budget, windowPrefix, content} = pairingCounts;
-      return {
-        coldDeclines:pairingCounts.coldDeclines, pairs, allEqual,
-        interrupted:pairingCounts.interrupted, noLinkedCompile:pairingCounts.noLinkedCompile,
-        uncaptured:pairingCounts.uncaptured, uncomparable:pairingCounts.uncomparable,
-        pending:pairingPending === null ? 0 : 1,
-        causes:{budget, windowPrefix, content, other:pairs - allEqual - budget - windowPrefix - content,
-          budget32To64PrefixEqual:pairingCounts.budget32To64PrefixEqual},
-        // fields.bytes.same already counts equal-length, fully equal bytes.
-        fields:Object.fromEntries(PAIRING_FIELDS.map(name => [name, {...pairingCounts.fields[name]}])),
-      };
     },
     close() {
       assert(!busy);
       if (!closed) {
         closed=true;
-        if (pairingEnabled) {
-          pairingPending = null;
-          pairingPageBase = null;
-          pairingInput = null;
-          pairingFallbackActive = false;
-        }
         e.WafexCloseCompiler();
       }
+    },
+    stageBranchPage(base, page) {
+      assert(!closed && !busy && typeof e.WafexBranchPageControl === 'function');
+      assert(typeof base === 'bigint' && base > 0n && base < (1n<<47n) && !(base & 4095n));
+      assert(page instanceof Uint8Array && page.length === 4096);
+      const ptr = Number(e.WafexBranchPageControl(1, base, page.length));
+      assert(ptr > 0, 'compiler rejected the second branch page');
+      bytes(ptr, page.length).set(page);
+    },
+    clearBranchPage() {
+      if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
     },
     getLastDecodedBytes() {
       if (closed || typeof e.WafexGetLastDecodedBytes !== 'function') return 0;
       return e.WafexGetLastDecodedBytes() >>> 0;
-    },
-    stageBranchPage(pageBase, pageBytes) {
-      assert(!closed && !busy && typeof e.WafexBranchPageControl === 'function');
-      assert(typeof pageBase === 'bigint' && (pageBase & 4095n) === 0n && pageBase < (1n<<47n));
-      assert(pageBytes instanceof Uint8Array && pageBytes.length > 0 && pageBytes.length <= 4096);
-      const ptr = Number(e.WafexBranchPageControl(1, pageBase, pageBytes.length));
-      assert(ptr > 0, 'WafexBranchPageControl(stage) rejected page2');
-      bytes(ptr, pageBytes.length).set(pageBytes);
-      if (pairingEnabled) pairingPageBase = pageBase;
-    },
-    getUsedBranchPage() {
-      if (closed || typeof e.WafexBranchPageControl !== 'function') return 0n;
-      return e.WafexBranchPageControl(2, 0n, 0);
-    },
-    getBranchPageSpan() {
-      if (closed || typeof e.WafexBranchPageControl !== 'function') return {minOffset:0,length:0};
-      const packed = e.WafexBranchPageControl(3, 0n, 0);
-      return {minOffset:Number(packed>>32n),length:Number(packed&0xffffffffn)};
-    },
-    clearBranchPage() {
-      if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
-      if (pairingEnabled) pairingPageBase = null;
     }
   };
   if (warmup) {
@@ -738,6 +355,9 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   return api;
 }
 
+// Keep the two kinds of page request separate. A straddling instruction
+// requires another fetch (-1). Tracing a branch target is speculative (5):
+// only the dispatcher may resolve it and decide whether it can be cached.
 export function createSnapshotImports(compiler, getMemory, {traceBranches=true}={}) {
   // The memory32 artifact retains i64 pointer parameters in its host ABI.
   const offset = value => typeof value === 'bigint' ? Number(value) : value >>> 0;
