@@ -187,13 +187,79 @@ export function inspectInstanceReuse(bytes, module, sharedMemory) {
   }
 }
 
-export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
+// The single-block compiler uses private mutable i64 inline-cache cells,
+// each initialized to 2^32 (not zero). Only admit that exact representation.
+// Expose the cells to the binder on a private copy of the module. Do not
+// change any function body, index, initializer, import, or guest-visible ABI.
+const MIC_INIT = 0x100000000n;
+const MIC_CELL = [0x7e, 1, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b];
+
+function micPlan(bytes, state, sharedMemory) {
+  if (!sharedMemory || state.reason !== 'mutable-private-global' ||
+      state.mutableGlobals !== state.definedGlobals || state.definedGlobals > 32 ||
+      state.importedMemories !== 1 || state.importedSharedMemories !== 1 ||
+      state.definedTables || state.definedMemories || state.hasStart ||
+      state.hasElements || state.hasData) return null;
+  const cursor = {offset: 8, end: bytes.length};
+  const count = state.definedGlobals;
+  let start = 0, end = 0;
+  while (cursor.offset < bytes.length) {
+    const at = cursor.offset;
+    const id = bytes[cursor.offset++];
+    if (![0, 1, 2, 3, 6, 7, 10].includes(id)) return null;
+    const size = readUleb(bytes, cursor);
+    const pos = cursor.offset;
+    skipBytes(cursor, size);
+    if (id === 6) {
+      if (size !== 1 + count * MIC_CELL.length || bytes[pos] !== count) return null;
+      for (let i = 0; i < count * MIC_CELL.length; ++i)
+        if (bytes[pos + 1 + i] !== MIC_CELL[i % MIC_CELL.length]) return null;
+    }
+    if (id === 7) {
+      // One function export named run, no globals exposed by the input.
+      if (size < 7 || bytes[pos] !== 1 || bytes[pos + 1] !== 3 ||
+          bytes[pos + 2] !== 114 || bytes[pos + 3] !== 117 ||
+          bytes[pos + 4] !== 110 || bytes[pos + 5] !== 0) return null;
+      start = at;
+      end = cursor.offset;
+      if (pos !== start + 2) return null;
+    }
+  }
+  if (!start) return null;
+  return {bytes, start, end, count, uses: 0};
+}
+
+function withMicExports({bytes, start, end, count}) {
+  // Single ASCII byte names A..`, one-byte global indices.
+  const size = end - start - 2 + count * 4;
+  const copy = new Uint8Array(bytes.length + count * 4 + (size >= 128 ? 1 : 0));
+  copy.set(bytes.subarray(0, start));
+  let pos = start;
+  copy[pos++] = 7;
+  if (size >= 128) copy[pos++] = (size & 127) | 128;
+  copy[pos++] = size >= 128 ? size >>> 7 : size;
+  copy[pos++] = 1 + count;
+  copy.set(bytes.subarray(start + 3, end), pos);
+  pos += end - start - 3;
+  for (let i = 0; i < count; ++i) {
+    copy[pos++] = 1;
+    copy[pos++] = 65 + i;
+    copy[pos++] = 3;
+    copy[pos++] = i;
+  }
+  copy.set(bytes.subarray(end), pos);
+  return new WebAssembly.Module(copy);
+}
+
+export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false} = {}) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 4096)
     throw new RangeError('maxEntries must be an integer from 1 to 4096');
   const idle = new Map();
   const lru = new Map();
-  const verdicts = new WeakMap();
+  let verdicts = new WeakMap();
+  const cells = new WeakMap();
   const stats = {
+    micCandidates: 0, micPromotions: 0, micResetHits: 0, micFailures: 0,
     enabled: true, maxEntries, entries: 0, peakEntries: 0, hits: 0, misses: 0,
     evictions: 0, auditedSafe: 0, skippedUnsafe: 0, mutablePrivateGlobals: 0,
     mutablePrivateGlobalCount: 0, mutableImportedGlobalCount: 0,
@@ -201,10 +267,16 @@ export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
     memoryImportNotShared: 0, malformedOrUnsupported: 0, clears: 0, clearedEntries: 0,
   };
 
-  function verdict(module, bytes, sharedMemory) {
+  function verdict(module, bytes, sharedMemory, owned) {
     let state = verdicts.get(module);
     if (!state) {
       state = inspectInstanceReuse(bytes, module, sharedMemory);
+      // Only the original private miss ticket is tied to the compiled
+      // module. Never inspect a shared staging span to authorize a reset.
+      if (resetMIC && owned && state.reason === 'mutable-private-global') {
+        state.mic = micPlan(bytes, state, sharedMemory);
+        if (state.mic) ++stats.micCandidates;
+      }
       verdicts.set(module, state);
       if (state.safe) ++stats.auditedSafe;
       else {
@@ -223,23 +295,54 @@ export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
     return state;
   }
 
-  function acquire(module, bytes, sharedMemory, instantiate) {
+  function acquire(module, bytes, sharedMemory, instantiate, owned = false) {
     if (typeof instantiate !== 'function') throw new TypeError('instantiate must be a function');
-    if (!verdict(module, bytes, sharedMemory).safe) return instantiate(module);
+    const state = verdict(module, bytes, sharedMemory, owned);
+    if (!state.safe && !state.mic) return instantiate(module);
     if (idle.has(module)) {
       const instance = idle.get(module);
       idle.delete(module);
       lru.delete(module);
       --stats.entries;
+      const globals = cells.get(instance);
+      if (globals) {
+        for (let i = 0; i < globals.length; ++i) globals[i].value = MIC_INIT;
+        ++stats.micResetHits;
+      }
       ++stats.hits;
       return instance;
     }
     ++stats.misses;
+    const plan = state.mic;
+    // Keep cold blocks on the normal path. Only specialize a repeatedly
+    // installed module, and keep the derived module local to this host.
+    if (plan && ++plan.uses >= 4) {
+      try {
+        if (!plan.compiled) {
+          plan.compiled = withMicExports(plan);
+          plan.bytes = null;
+          ++stats.micPromotions;
+        }
+        const instance = instantiate(plan.compiled);
+        const globals = [];
+        for (let i = 0; i < plan.count; ++i) {
+          const g = instance.exports[String.fromCharCode(65 + i)];
+          if (!(g instanceof WebAssembly.Global) || g.value !== MIC_INIT)
+            throw Error('unexpected MIC initializer');
+          globals.push(g);
+        }
+        cells.set(instance, globals);
+        return instance;
+      } catch {
+        ++stats.micFailures;
+        state.mic = null;
+      }
+    }
     return instantiate(module);
   }
 
   function release(module, instance) {
-    if (!verdicts.get(module)?.safe || idle.has(module)) return false;
+    if ((!verdicts.get(module)?.safe && !cells.has(instance)) || idle.has(module)) return false;
     while (idle.size >= maxEntries) {
       const oldest = lru.keys().next().value;
       if (!oldest) return false;
@@ -259,6 +362,7 @@ export function createBoundedInstanceReuse({maxEntries = 256} = {}) {
     stats.clearedEntries += idle.size;
     ++stats.clears;
     idle.clear();
+    verdicts = new WeakMap();
     lru.clear();
     stats.entries = 0;
   }

@@ -50,7 +50,7 @@ import {createBoundedInstanceReuse} from './instance-reuse.mjs';
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256} = {}) {
+  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   if (typeof allowModuleReuse !== 'boolean')
@@ -93,7 +93,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
                            fastInstantiate, validateImports, moduleReuse, allowModuleReuse,
-                           allowInstanceReuse, maxIdleInstances});
+                           allowInstanceReuse, maxIdleInstances, resetMIC});
     host.collected = collected;
     return host;
   };
@@ -183,7 +183,7 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256}) {
+  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false}) {
   if (typeof allowModuleReuse !== 'boolean')
     throw new TypeError('allowModuleReuse must be a boolean when provided');
   if (allowModuleReuse && moduleReuse !== undefined)
@@ -194,7 +194,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     throw new TypeError('allowInstanceReuse requires allowModuleReuse');
   const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
   const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse() : null;
-  const instanceHost = allowInstanceReuse ? createBoundedInstanceReuse({maxEntries:maxIdleInstances}) : null;
+  const instanceHost = allowInstanceReuse ? createBoundedInstanceReuse({
+    maxEntries:maxIdleInstances,
+    resetMIC:resetMIC === true && general && fastInstantiate && typeof createMemoryBlockInstantiator === 'function',
+  }) : null;
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -365,9 +368,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
               !(hoistFastMem && FASTMEM_IMPORTS.includes(name)))
             throw Error(`import env.${name} is not an approved general ExternalMM helper`);
       const instance = instanceHost
-        ? instanceHost.acquire(compiled, bytes,
+        ? instanceHost.acquire(compiled, ticket?.bytes ?? bytes,
           typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer,
-          module => moduleHost ? moduleHost.instantiate(module, instantiateBlock) : instantiateBlock(module))
+          instantiateBlock, Boolean(ticket?.bytes))
         : moduleHost ? moduleHost.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
