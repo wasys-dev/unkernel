@@ -7,7 +7,7 @@ import {createMemoryBlockInstantiator, instantiateMemoryBlock} from '../js/track
 
 const uleb = n => n < 128 ? [n] : [(n & 127) | 128, ...uleb(n >>> 7)];
 const section = (id, body) => [id, ...uleb(body.length), ...body];
-function block(count, {wrongInit = false, data = false, tail = false} = {}) {
+function block(count, {wrongInit = false, data = false, tail = false, shared = true} = {}) {
   const tableName = new TextEncoder().encode('__indirect_function_table');
   const table = tail ? [3,101,110,118,tableName.length,...tableName,1,0x70,0,0] : [];
   const globals = [count];
@@ -22,7 +22,7 @@ function block(count, {wrongInit = false, data = false, tail = false} = {}) {
   return Uint8Array.from([
     0,97,115,109,1,0,0,0,
     ...section(1, [1,96,0,1,0x7e]),
-    ...section(2, [tail ? 2 : 1,...table,3,101,110,118,6,109,101,109,111,114,121,2,3,1,2]),
+    ...section(2, [tail ? 2 : 1,...table,3,101,110,118,6,109,101,109,111,114,121,2,shared ? 3 : 1,1,2]),
     ...section(3, [1,0]),
     ...section(6, globals),
     ...section(7, [1,3,114,117,110,0,0]),
@@ -31,8 +31,8 @@ function block(count, {wrongInit = false, data = false, tail = false} = {}) {
   ]);
 }
 
-function bind(bytes, resetMIC, differentTable = false) {
-  const memory = new WebAssembly.Memory({initial:1,maximum:2,shared:true});
+function bind(bytes, resetMIC, differentTable = false, shared = true) {
+  const memory = new WebAssembly.Memory({initial:1,maximum:2,shared});
   const table = new WebAssembly.Table({element:'anyfunc',initial:2});
   const host = createSlotHost({table, memory, slotFns:[0,1], general:true,
     allowModuleReuse:true, allowInstanceReuse:true, resetMIC, tailChaining:true,
@@ -105,4 +105,22 @@ test('a different runtime table must never qualify for the bound-tail exception'
   assert.equal(host.stats().micCandidates, 0);
   assert.equal(host.stats().statefulImports, 1);
   host.shutdown();
+});
+
+test('an unshared imported memory stays with its own single-CPU host', () => {
+  const bytes = block(7, {tail:true, shared:false});
+  const a = bind(bytes, true, false, false);
+  const b = bind(bytes, true, false, false);
+  const seen = new Set();
+  for (const host of [a, b]) {
+    for (let i = 0; i < 6; ++i) {
+      const run = host.install(0);
+      assert.equal(run(), 0n);
+      if (i >= 3) seen.add(run);
+      host.free(0);
+    }
+    assert.equal(host.stats().micResetHits, 2);
+    host.shutdown();
+  }
+  assert.equal(seen.size, 2);
 });

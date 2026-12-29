@@ -198,7 +198,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     maxEntries:maxIdleInstances,
     boundTailTable:resetMIC === true && tailChaining && table instanceof WebAssembly.Table &&
       Object.getOwnPropertyDescriptor(runtime, '__indirect_function_table')?.value === table,
-    resetMIC:resetMIC === true && general && fastInstantiate && typeof createMemoryBlockInstantiator === 'function',
+    resetMIC:resetMIC === true && general && fastInstantiate &&
+      memory instanceof WebAssembly.Memory && typeof createMemoryBlockInstantiator === 'function',
   }) : null;
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');

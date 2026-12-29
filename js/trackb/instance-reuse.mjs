@@ -195,10 +195,12 @@ const MIC_INIT = 0x100000000n;
 const MIC_CELL = [0x7e, 1, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b];
 
 function micPlan(bytes, module, state, sharedMemory, boundTailTable) {
-  if (!sharedMemory || !state.mutableGlobals || state.importedGlobals || state.importedTags ||
+  // Single-CPU kernels bind an unshared env.memory. Its owner is still
+  // the fixed host, and a memory defined by the module is never eligible.
+  if (!state.mutableGlobals || state.importedGlobals || state.importedTags ||
       state.importedTables > 1 || (state.importedTables && !boundTailTable) ||
       state.mutableGlobals !== state.definedGlobals || state.definedGlobals > 32 ||
-      state.importedMemories !== 1 || state.importedSharedMemories !== 1 ||
+      state.importedMemories !== 1 || state.importedSharedMemories !== Number(sharedMemory) ||
       state.definedTables || state.definedMemories || state.hasStart ||
       state.hasElements || state.hasData) return null;
   // A shared tail table is owned by this binder, not the instance. Only
