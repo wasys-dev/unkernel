@@ -45,10 +45,17 @@ jobs:
         env:
           UNKERNEL_CACHE_DIR: ${{ runner.temp }}/alpine-cache
         run: |
+          # A source checkout resolves distro images from vendor/build.
+          # Exercise the packaged release resolver from a clean consumer.
+          mkdir "$RUNNER_TEMP/consumer"
+          cp wasys/integration/acceptance/boot.mjs "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/packages/wasys-dev-{core,unkernel}-*.tgz
           for round in cold warm; do
             ROUND="$round" timeout 220 node --input-type=module <<'JS'
-          import {boot} from './wasys/integration/acceptance/boot.mjs';
-          const spec = new URL('./unkernel/dist/node.mjs', import.meta.url).href;
+          import {boot} from './boot.mjs';
+          const spec = '@wasys-dev/unkernel';
           const {fetchDistro} = await import(spec);
           const result = await boot(spec, await fetchDistro('alpine'));
           console.log('PINNED_HOST_BOOT', JSON.stringify({round:process.env.ROUND, ...result}));
