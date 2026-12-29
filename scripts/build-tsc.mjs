@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { materializeRuntime } from "./materialize-runtime.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tsc = path.join(root, "node_modules/.bin/tsc");
 
+await materializeRuntime(["js", "dist"]);
 execFileSync(tsc, ["-p", "tsconfig.build.json"], { cwd: root, stdio: "inherit" });
 
 const wrappers = [
@@ -23,9 +25,6 @@ for (const [mjs, jsTarget, dmts, dtsTarget] of wrappers) {
 	fs.writeFileSync(path.join(root, mjs), `export * from "${jsTarget}";\n`);
 	fs.writeFileSync(path.join(root, dmts), `export * from "${jsTarget}";\n`);
 }
-
-// These MIT host modules are JavaScript sources and are not emitted by tsc.
-fs.cpSync(path.join(root, "js/trackb"), path.join(root, "dist/trackb"), { recursive: true });
 
 // Executable bin shim matching package.json "bin": { "unkernel": "./dist/cli.mjs" }.
 const cliShim = path.join(root, "dist/cli.mjs");

@@ -1130,3 +1130,13 @@ linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in
 `kernel/patches/llvm` follow LLVM's license (Apache-2.0 WITH
 LLVM-exception).
+
+### Building the Wasys SDK from source
+
+Run `node scripts/materialize-runtime.mjs` before running the x86-64 backend
+directly from TypeScript. Both build scripts already do this. The build
+checks the four JavaScript host files against `scripts/runtime-lock.json`.
+For an offline build, set `WAFEX_RUNTIME_DIR` to the pinned wafex `runtime`
+directory and `KWFEX_RUNTIME_DIR` to the pinned kwfex `backends/wafex/wasm`
+directory. Edit the original modules in those projects. Files in
+`js/trackb` are generated.
