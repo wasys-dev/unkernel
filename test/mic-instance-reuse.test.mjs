@@ -7,7 +7,9 @@ import {createMemoryBlockInstantiator, instantiateMemoryBlock} from '../js/track
 
 const uleb = n => n < 128 ? [n] : [(n & 127) | 128, ...uleb(n >>> 7)];
 const section = (id, body) => [id, ...uleb(body.length), ...body];
-function block(count, {wrongInit = false, data = false} = {}) {
+function block(count, {wrongInit = false, data = false, tail = false} = {}) {
+  const tableName = new TextEncoder().encode('__indirect_function_table');
+  const table = tail ? [3,101,110,118,tableName.length,...tableName,1,0x70,0,0] : [];
   const globals = [count];
   const init = [0x42, 0x80, 0x80, 0x80, 0x80, 0x10];
   const body = [0, 0x42, 0];
@@ -20,7 +22,7 @@ function block(count, {wrongInit = false, data = false} = {}) {
   return Uint8Array.from([
     0,97,115,109,1,0,0,0,
     ...section(1, [1,96,0,1,0x7e]),
-    ...section(2, [1,3,101,110,118,6,109,101,109,111,114,121,2,3,1,2]),
+    ...section(2, [tail ? 2 : 1,...table,3,101,110,118,6,109,101,109,111,114,121,2,3,1,2]),
     ...section(3, [1,0]),
     ...section(6, globals),
     ...section(7, [1,3,114,117,110,0,0]),
@@ -29,11 +31,13 @@ function block(count, {wrongInit = false, data = false} = {}) {
   ]);
 }
 
-function bind(bytes, resetMIC) {
+function bind(bytes, resetMIC, differentTable = false) {
   const memory = new WebAssembly.Memory({initial:1,maximum:2,shared:true});
   const table = new WebAssembly.Table({element:'anyfunc',initial:2});
   const host = createSlotHost({table, memory, slotFns:[0,1], general:true,
-    allowModuleReuse:true, allowInstanceReuse:true, resetMIC,
+    allowModuleReuse:true, allowInstanceReuse:true, resetMIC, tailChaining:true,
+    runtime:{__indirect_function_table:differentTable ?
+      new WebAssembly.Table({element:'anyfunc',initial:2}) : table},
     createMemoryBlockInstantiator, instantiateMemoryBlock});
   const view = new Uint8Array(memory.buffer, 256, bytes.length);
   return {
@@ -50,7 +54,7 @@ function bind(bytes, resetMIC) {
 }
 
 for (const count of [1, 7, 32]) test('reset ' + count + ' private MIC cells only after slot release', () => {
-  const host = bind(block(count), true);
+  const host = bind(block(count, {tail:count !== 1}), true);
   for (let i = 0; i < 3; ++i) {
     assert.equal(host.install(0)(), 0n);
     host.free(0);
@@ -87,4 +91,15 @@ test('keep cold, disabled, mismatched or initializing instances out of MIC recyc
     assert.equal(host.stats().micPromotions, 0);
     host.shutdown();
   }
+});
+
+test('a different runtime table must never qualify for the bound-tail exception', () => {
+  const host = bind(block(7, {tail:true}), true, true);
+  for (let i = 0; i < 8; ++i) {
+    assert.equal(host.install(0)(), 0n);
+    host.free(0);
+  }
+  assert.equal(host.stats().micCandidates, 0);
+  assert.equal(host.stats().statefulImports, 1);
+  host.shutdown();
 });

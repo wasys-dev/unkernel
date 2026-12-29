@@ -194,12 +194,22 @@ export function inspectInstanceReuse(bytes, module, sharedMemory) {
 const MIC_INIT = 0x100000000n;
 const MIC_CELL = [0x7e, 1, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b];
 
-function micPlan(bytes, state, sharedMemory) {
-  if (!sharedMemory || state.reason !== 'mutable-private-global' ||
+function micPlan(bytes, module, state, sharedMemory, boundTailTable) {
+  if (!sharedMemory || !state.mutableGlobals || state.importedGlobals || state.importedTags ||
+      state.importedTables > 1 || (state.importedTables && !boundTailTable) ||
       state.mutableGlobals !== state.definedGlobals || state.definedGlobals > 32 ||
       state.importedMemories !== 1 || state.importedSharedMemories !== 1 ||
       state.definedTables || state.definedMemories || state.hasStart ||
       state.hasElements || state.hasData) return null;
+  // A shared tail table is owned by this binder, not the instance. Only
+  // the exact table captured by its fixed import bag can be reused.
+  for (const {kind, name, module: ns} of WebAssembly.Module.imports(module)) {
+    if (ns !== 'env') return null;
+    if (kind === 'memory' && name === 'memory') continue;
+    if (kind === 'function' && name.startsWith('Wafex')) continue;
+    if (kind === 'table' && boundTailTable && name === '__indirect_function_table') continue;
+    return null;
+  }
   const cursor = {offset: 8, end: bytes.length};
   const count = state.definedGlobals;
   let start = 0, end = 0;
@@ -251,7 +261,7 @@ function withMicExports({bytes, start, end, count}) {
   return new WebAssembly.Module(copy);
 }
 
-export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false} = {}) {
+export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false, boundTailTable = false} = {}) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 4096)
     throw new RangeError('maxEntries must be an integer from 1 to 4096');
   const idle = new Map();
@@ -273,13 +283,14 @@ export function createBoundedInstanceReuse({maxEntries = 256, resetMIC = false} 
       state = inspectInstanceReuse(bytes, module, sharedMemory);
       // Only the original private miss ticket is tied to the compiled
       // module. Never inspect a shared staging span to authorize a reset.
-      if (resetMIC && owned && state.reason === 'mutable-private-global') {
-        state.mic = micPlan(bytes, state, sharedMemory);
+      if (resetMIC && owned && (state.reason === 'mutable-private-global' ||
+          state.reason === 'stateful-import')) {
+        state.mic = micPlan(bytes, module, state, sharedMemory, boundTailTable);
         if (state.mic) ++stats.micCandidates;
       }
       verdicts.set(module, state);
       if (state.safe) ++stats.auditedSafe;
-      else {
+      else if (!state.mic) {
         ++stats.skippedUnsafe;
         stats.mutablePrivateGlobalCount += state.mutableGlobals;
         stats.mutableImportedGlobalCount += state.importedMutableGlobals;
