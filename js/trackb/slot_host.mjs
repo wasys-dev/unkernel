@@ -27,10 +27,6 @@
 //     eviction) is an idempotent no-op counted in freeIdempotent. Anything
 //     outside the managed pool throws loudly and bumps freeRejects.
 //
-import {createModuleGhost} from './module-ghost.mjs';
-import {createBoundedModuleReuse} from './bounded-module-reuse.mjs';
-import {createBoundedInstanceReuse} from './instance-reuse.mjs';
-
 // wasm64 tables are i64-indexed: every table.get/table.set takes BigInt.
 
 // One-call adoption factory for the official CPU backend (C2) and ELF
@@ -49,18 +45,9 @@ import {createBoundedInstanceReuse} from './instance-reuse.mjs';
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false, protectHot = false} = {}) {
+  fastInstantiate = true, validateImports = false} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
-  if (typeof allowModuleReuse !== 'boolean')
-    throw new TypeError('allowModuleReuse must be a boolean when provided');
-  if (allowModuleReuse && moduleReuse !== undefined)
-    throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
-  if (typeof allowInstanceReuse !== 'boolean')
-    throw new TypeError('allowInstanceReuse must be a boolean when provided');
-  if (allowInstanceReuse && !allowModuleReuse)
-    throw new TypeError('allowInstanceReuse requires allowModuleReuse');
   const resolveExports = () => {
     const k = typeof kernel === 'function' ? kernel() : kernel;
     if (!k) return null;
@@ -92,8 +79,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, moduleReuse, allowModuleReuse,
-                           allowInstanceReuse, maxIdleInstances, resetMIC, protectHot});
+                           fastInstantiate, validateImports});
     host.collected = collected;
     return host;
   };
@@ -104,12 +90,6 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
               kw_host_jit_free: delegate('kw_host_jit_free')},
     // A VM that never installed a block has no host slots to release.
     assertShutdown: () => host?.assertShutdown(),
-    stats: () => host?.stats() ?? {
-      ...(moduleReuse ? {moduleReuse:{mode:moduleReuse}} : {}),
-      ...(allowModuleReuse ? {boundedModuleReuse:{enabled:true, entries:0, bytes:0,
-        maxEntries:2048, maxBytes:8 * 1024 * 1024, maxSingleBytes:64 * 1024}} : {}),
-      ...(allowInstanceReuse ? {instanceReuse:{enabled:true, entries:0, maxEntries:maxIdleInstances}} : {}),
-    },
     getHost: build,
     collect: () => build().collected,
   };
@@ -182,25 +162,7 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, moduleReuse, allowModuleReuse = false,
-  allowInstanceReuse = false, maxIdleInstances = 256, resetMIC = false, protectHot = false}) {
-  if (typeof allowModuleReuse !== 'boolean')
-    throw new TypeError('allowModuleReuse must be a boolean when provided');
-  if (allowModuleReuse && moduleReuse !== undefined)
-    throw new TypeError('allowModuleReuse cannot be combined with the historical moduleReuse mode');
-  if (typeof allowInstanceReuse !== 'boolean')
-    throw new TypeError('allowInstanceReuse must be a boolean when provided');
-  if (allowInstanceReuse && !allowModuleReuse)
-    throw new TypeError('allowInstanceReuse requires allowModuleReuse');
-  const moduleHost = moduleReuse === undefined ? null : createModuleGhost(moduleReuse);
-  const boundedModuleHost = allowModuleReuse ? createBoundedModuleReuse({protectHot}) : null;
-  const instanceHost = allowInstanceReuse ? createBoundedInstanceReuse({
-    maxEntries:maxIdleInstances,
-    boundTailTable:resetMIC === true && tailChaining && table instanceof WebAssembly.Table &&
-      Object.getOwnPropertyDescriptor(runtime, '__indirect_function_table')?.value === table,
-    resetMIC:resetMIC === true && general && fastInstantiate &&
-      memory instanceof WebAssembly.Memory && typeof createMemoryBlockInstantiator === 'function',
-  }) : null;
+  fastInstantiate = true, validateImports = false}) {
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -274,8 +236,6 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     : null;
   const fastTraps = contiguous ? new Array(poolSize) : null;
   const fastOcc = contiguous ? new Uint8Array(poolSize) : null;
-  const fastInstances = instanceHost && contiguous ? new Array(poolSize) : null;
-  const fastModules = instanceHost && contiguous ? new Array(poolSize) : null;
   let fastLiveCount = 0;
 
   const liveMap = contiguous ? null : new Map();  // fallback: slot -> {compiled, instance, trap}
@@ -351,15 +311,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       // Keep direct Uint8Array(buffer, ptr, len) view (measured faster than subarray in C2 W75).
       const bytes = new Uint8Array(memory.buffer, ptrIdx, lenIdx);
-      let ticket = null;
-      if (boundedModuleHost) {
-        try { ticket = boundedModuleHost.lookup(bytes); } catch { boundedModuleHost.lookupFailed(); }
-      } else if (moduleHost) {
-        try { ticket = moduleHost.lookup(bytes); } catch { moduleHost.lookupFailed(); }
-      }
-      const compiled = ticket?.module ?? (boundedModuleHost && ticket
-        ? boundedModuleHost.construct(ticket, bytes)
-        : moduleHost ? moduleHost.construct(ticket?.bytes ?? bytes) : new WebAssembly.Module(bytes));
+      const compiled = new WebAssembly.Module(bytes);
       // General profile: enforce the approved helper whitelist here too, so
       // non-approved HLE/SoftwareMM imports never reach instantiation even
       // when the injected instantiateMemoryBlock does not validate.
@@ -370,32 +322,18 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
               !(tailChaining && name === 'WafexResolveTailTarget') &&
               !(hoistFastMem && FASTMEM_IMPORTS.includes(name)))
             throw Error(`import env.${name} is not an approved general ExternalMM helper`);
-      const instance = instanceHost
-        ? instanceHost.acquire(compiled, ticket?.bytes ?? bytes,
-          typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer,
-          instantiateBlock, Boolean(ticket?.bytes))
-        : moduleHost ? moduleHost.instantiate(compiled, instantiateBlock) : instantiateBlock(compiled);
+      const instance = instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
       table.set(key, run);
       published = true;
       if (contiguous) {
         fastOcc[idx] = 1;
-        if (instanceHost) {
-          fastInstances[idx] = instance;
-          fastModules[idx] = compiled;
-        }
         ++fastLiveCount;
       } else {
         liveMap.set(slotIdx, {compiled, instance, trap});
       }
       ++installs;
-      if (moduleHost && ticket && !ticket.module) {
-        try { moduleHost.publish(ticket, compiled); } catch { /* optional cache only */ }
-      }
-      if (boundedModuleHost && ticket && !ticket.module) {
-        try { boundedModuleHost.publish(ticket, compiled); } catch { /* optional cache only */ }
-      }
       return 0;
     } catch (err) {
       // Rollback: the C manager restores the free list itself, so the table
@@ -435,11 +373,6 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         return;
       }
       table.set(key, trap);
-      if (instanceHost) {
-        instanceHost.release(fastModules[idx], fastInstances[idx]);
-        fastModules[idx] = undefined;
-        fastInstances[idx] = undefined;
-      }
       fastOcc[idx] = 0;
       --fastLiveCount;
       ++releases;
@@ -460,7 +393,6 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     }
     table.set(key, entry.trap);
     liveMap.delete(slotIdx);
-    instanceHost?.release(entry.compiled, entry.instance);
     ++releases;
   }
 
@@ -471,20 +403,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent,
-      ...(moduleHost ? {moduleReuse:moduleHost.snapshot()} : {}),
-      ...(boundedModuleHost ? {
-        activeSlots: contiguous ? fastLiveCount : liveMap.size,
-        boundedModuleReuse: boundedModuleHost.snapshot(),
-      } : {}),
-      ...(instanceHost ? {instanceReuse:instanceHost.snapshot()} : {})}),
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent}),
     // Zero residual instances on process/CPU shutdown (CONTRACTS_V1.md 2).
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
-      instanceHost?.clear();
-      moduleHost?.clear();
-      boundedModuleHost?.clear();
     },
   };
 }

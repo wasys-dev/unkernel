@@ -54,8 +54,8 @@ export async function compileSnapshot(module, pc, input, count, pages, {dispatch
 export async function createSnapshotCompiler(module, {dispatch=false,externalMM=false,
     memoryProvider=externalMM?'external':'none',sharedMemory=false,
     profile,externalProfile=profile??'strict',warmup=false,mem32Table32=false,
-    hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,branchPage=false,
-    collectOperations,validateBlock,onReady,compilerMem32=false,collectMarkers=true}={}) {
+    hoistFastMem=false,elideStraightlineBudgetCheck=false,multiblock=false,inlineTlb=false,compat32=false,
+    collectOperations,validateBlock,onReady,compilerMem32=false}={}) {
   assert(['external','software','none'].includes(memoryProvider));
   assert(['strict','general'].includes(externalProfile));
   assert(typeof mem32Table32 === 'boolean');
@@ -64,25 +64,19 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   assert(typeof multiblock === 'boolean');
   assert(typeof inlineTlb === 'boolean');
   assert(typeof compat32 === 'boolean');
-  assert(typeof branchPage === 'boolean');
   assert(!(elideStraightlineBudgetCheck && multiblock),
     'elideStraightlineBudgetCheck (0x0800) and multiblock (0x1000) cannot be combined');
   const hasMemory=memoryProvider!=='none';
   const generalExternal=externalProfile==='general';
   const trackOperations=collectOperations ?? !generalExternal;
-  assert(typeof collectMarkers === 'boolean');
-  assert(collectMarkers || (generalExternal && !trackOperations),
-    'collectMarkers:false requires untracked external-general mode');
-  const captureMarkers=collectMarkers;
   const checkBlockValid=validateBlock ?? !generalExternal;
   assert(typeof trackOperations === 'boolean');
   assert(typeof checkBlockValid === 'boolean');
   assert(!generalExternal || memoryProvider==='external', 'general externalProfile requires external memoryProvider');
   assert(!hasMemory || dispatch);
-  let markers, markerCountTotal=0, markerCallbacks=0, markerBatchExpected=false, markerBatchReceived=false,
-    accessPositions, rmw, previousAccess;
+  let markers, accessPositions, rmw, previousAccess;
   let pc, input, count, pages, wantTailChain=false, wantMem32=mem32Table32, wantHoistFastMem=hoistFastMem,
-    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=branchPage, busy=false, closed=false, requests=0;
+    wantElideBudget=elideStraightlineBudgetCheck, wantMultiblock=multiblock, wantInlineTlb=inlineTlb, wantCompat32=compat32, wantBranchPage=false, busy=false, closed=false, requests=0;
   const operations = new Set();
   assert(typeof compilerMem32 === 'boolean');
   const memory = compilerMem32
@@ -92,7 +86,7 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const view = () => new DataView(memory.buffer);
   const bytes = (p,n) => new Uint8Array(memory.buffer,Number(p),Number(n));
   const put = (p,v) => view().setBigUint64(p,BigInt(v),true);
-  let thread = 0n, result, received = false, coldDecline;
+  let thread = 0n, result, received = false;
   const mappings = new Map();
   const decoder = new TextDecoder();
   function diagnostic(data) {
@@ -163,18 +157,8 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   const imports = {env:{memory},linux:{syscall,get_thread_area:()=>thread},
     linux_user_poll:{poll_needed:()=>0},pilot:{
       marker(offset,isolated) {
-        markerCallbacks++;
-        if (markerBatchExpected) {
-          assert(!markerBatchReceived && Number.isInteger(offset) && offset>0 && offset<=256 &&
-            (isolated===0 || isolated===1), 'invalid aggregate marker callback');
-          markerCountTotal+=offset;
-          if (isolated) rmw=true;
-          markerBatchReceived=true;
-          return;
-        }
         if (isolated) rmw=true;
-        markerCountTotal++;
-        if (captureMarkers) markers.push(offset);
+        markers.push(offset);
       },
       operation(ptr,len) {
         if (!trackOperations) return;
@@ -214,28 +198,13 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       result(ptr,len,decoded,blocks,ops,reads) {
         assert(received && !result);
         result = {block:bytes(ptr,len).slice(),telemetry:{decoded,blocks,ops,reads,postRA:true}};
-      },
-      decline(reasonPtr,reasonLen,opPtr,opLen) {
-        assert(coldDecline === undefined, 'cold decline may be reported only once');
-        function readIdentifier(ptr,len,required) {
-          const n=Number(len);
-          if (!Number.isSafeInteger(n) || n<0 || n>47) return required?'other':'';
-          const raw=bytes(Number(ptr),n);
-          let value='';
-          for (const c of raw) {
-            if (!((c>=0x30 && c<=0x39) || (c>=0x41 && c<=0x5a) ||
-                  (c>=0x61 && c<=0x7a) || c===0x5f)) return required?'other':'';
-            value+=String.fromCharCode(c);
-          }
-          return value || (required?'unknown':'');
-        }
-        coldDecline={rejectReason:readIdentifier(reasonPtr,reasonLen,true),
-          rejectOpName:readIdentifier(opPtr,opLen,false)};
       }
     }};
   for (const {module:ns,name,kind} of WebAssembly.Module.imports(module)) {
     if (kind==='function') (imports[ns]??={})[name]??=()=>{throw Error('unexpected import '+ns+'.'+name)};
   }
+  // Browser main threads limit synchronous instantiation of large modules.
+  // Only startup is async. Every call from the kernel into compile() stays synchronous.
   const {exports: e}=await WebAssembly.instantiate(module,imports);
   // Match musl's wasm crt_arch startup but leave main/exit to the one-shot
   // executable. The reactor remains alive until close().
@@ -245,37 +214,20 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   e.__libc_start_init();
   e.__wasm_call_ctors();
   onReady?.(e,memory);
-  const markerBatchProtocol=typeof e.WafexCompileSnapshot==='function' &&
-    e.WafexCompileSnapshot.length===1;
   const api = {
-    compile(address, snapshot, limit, memoryPages, {tailChaining=false, coldTrial=false, coldProbe=false, coldReadOnly=false, mem32Table32: callMem32=mem32Table32,
+    compile(address, snapshot, limit, memoryPages, {tailChaining=false, mem32Table32: callMem32=mem32Table32,
       hoistFastMem: callHoist=hoistFastMem, elideStraightlineBudgetCheck: callElideBudget=elideStraightlineBudgetCheck,
-      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage: callBranchPage=branchPage}={}) {
+      multiblock: callMultiblock=multiblock, inlineTlb: callInlineTlb=inlineTlb, compat32: callCompat32=compat32, branchPage=false}={}) {
       assert(!closed && !busy);
-      assert(typeof coldProbe === 'boolean');
-      assert(typeof coldReadOnly === 'boolean');
-      assert(!coldProbe || coldTrial === true, 'coldProbe requires coldTrial:true');
-      assert(!coldReadOnly || coldProbe === true, 'coldReadOnly requires coldProbe:true');
-      if (coldTrial) {
-        assert(typeof e.WafexTryColdSnapshot==='function' && dispatch &&
-          memoryProvider==='external' && generalExternal && captureMarkers &&
-          !callCompat32 && !tailChaining && !callMultiblock && !callBranchPage,
-          'cold trial requires an experimental compiler and immutable single-page x86-64 fixture');
-        assert(!coldProbe || typeof e.WafexProbeColdSnapshot==='function',
-          'coldProbe requires an experimental compiler with WafexProbeColdSnapshot');
-        assert(!coldReadOnly || typeof e.WafexProbeReadOnlyColdSnapshot==='function',
-          'coldReadOnly requires an experimental compiler with WafexProbeReadOnlyColdSnapshot');
-      }
       assert(typeof tailChaining === 'boolean');
       assert(typeof callMem32 === 'boolean');
       assert(typeof callHoist === 'boolean');
       assert(typeof callElideBudget === 'boolean');
       assert(typeof callMultiblock === 'boolean');
       assert(typeof callInlineTlb === 'boolean');
+      assert(typeof branchPage === 'boolean');
+      assert(!branchPage || (callMultiblock && typeof e.WafexBranchPageControl === 'function'));
       assert(typeof callCompat32 === 'boolean');
-      assert(typeof callBranchPage === 'boolean');
-      assert(!callBranchPage || (callMultiblock && hasMemory && typeof e.WafexBranchPageControl === 'function'),
-        'branchPage (0x01000000) requires multiblock, external memoryProvider, and v1.9.40+ compiler');
       assert(!callInlineTlb || callHoist, 'inlineTlb (0x2000) requires hoistFastMem (0x0400)');
       assert(!(callElideBudget && callMultiblock),
         'elideStraightlineBudgetCheck (0x0800) and multiblock (0x1000) cannot be combined');
@@ -292,49 +244,26 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
       assert(Number.isSafeInteger(limit) && limit > 0 && limit <= 256);
       assert(Number.isSafeInteger(memoryPages) && memoryPages > 0 && memoryPages <= 262144);
       pc=address; input=snapshot; count=limit; pages=memoryPages; wantTailChain=tailChaining;
-      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=callBranchPage;
+      wantMem32=callMem32; wantHoistFastMem=callHoist; wantElideBudget=callElideBudget; wantMultiblock=callMultiblock; wantInlineTlb=callInlineTlb; wantCompat32=callCompat32; wantBranchPage=branchPage;
       operations.clear();
-      markers=captureMarkers?[]:undefined;
-      markerCountTotal=0;
-      markerCallbacks=0;
-      markerBatchExpected=!captureMarkers && markerBatchProtocol;
-      markerBatchReceived=false;
+      markers=[];
       accessPositions=[];
       previousAccess=undefined;
       rmw=false;
       if (hasMemory) assert(limit <= (wantMultiblock ? 64 : 32));
       received=false;
-      coldDecline=undefined;
       busy=true;
       let inWasm = true;
       try {
-        const status=coldTrial ? (coldProbe ? (coldReadOnly ? e.WafexProbeReadOnlyColdSnapshot() : e.WafexProbeColdSnapshot()) : e.WafexTryColdSnapshot()) : markerBatchExpected
-          ? e.WafexCompileSnapshot(0x4d430001)
-          : e.WafexCompileSnapshot();
-        if (status===0 || status===4 || (coldTrial && status===6) || (coldProbe && status===7)) inWasm = false;
-        if (status===0 && markerBatchExpected)
-          assert(markerBatchReceived && markerCallbacks===1,
-            'compact marker protocol did not return exactly one summary callback');
+        const status=e.WafexCompileSnapshot();
+        if (status===0 || status===4 || status===5) inWasm = false;
+        if (status===5) {
+          assert(wantBranchPage && !result);
+          return {needBranchPage:e.WafexBranchPageControl(0,0n,0)};
+        }
         if (status===4) {
           assert(dispatch && remaining<15 && input.length===remaining && !result && !operations.size);
           return {needPage:address+BigInt(remaining)};
-        }
-        if (status===5) {
-          assert(wantBranchPage && typeof e.WafexBranchPageControl === 'function' && !result);
-          return {needBranchPage:e.WafexBranchPageControl(0,0n,0)};
-        }
-        if (coldProbe && status===7) {
-          assert(!result, 'declined cold probe unexpectedly returned a Wasm module');
-          return {coldDeclined:true,
-            rejectReason:coldDecline?.rejectReason ?? 'unknown',
-            rejectOpName:coldDecline?.rejectOpName ?? ''};
-        }
-        if (coldTrial && status===6) {
-          assert(result && result.telemetry.reads>0 && result.telemetry.ops>0 &&
-            markerCountTotal===result.telemetry.decoded && markerCountTotal>0 &&
-            markerCountTotal<=count && result.block.length >= 4 && new DataView(result.block.buffer, result.block.byteOffset).getUint32(0) === 0x43495233);
-          return {coldIR:result.block,telemetry:{...result.telemetry,markers,
-            compilerLinearBytes:memory.buffer.byteLength,request:++requests}};
         }
         assert.equal(status,0);
         assert(result && result.telemetry.reads>0);
@@ -347,23 +276,19 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
             result.telemetry.operations=Array.from(operations);
           }
           if (hasMemory) {
-            if (!wantBranchPage) assert.equal(markerCountTotal,result.telemetry.decoded);
+            // Linear marker positions do not describe non-contiguous branch targets.
+            if (!wantBranchPage) assert.equal(markers.length,result.telemetry.decoded);
             if (!generalExternal && (accessPositions[1]===0 || operations.has('MemSet') || operations.has('MemCpy') ||
                 operations.has('Break') || operations.has('Div') || operations.has('UDiv') ||
                 operations.has('WasmCheckAlignment') || operations.has('WasmX87Wait') ||
                 operations.has('WasmCheckX87PendingInvalid')))
               assert.equal(markers.length,1);
             result.telemetry.accesses=accessPositions.length;
-            if (captureMarkers) result.telemetry.markers=markers;
-            else {
-              result.telemetry.markerCount=markerCountTotal;
-              result.telemetry.markerCallbacks=markerCallbacks;
-              result.telemetry.markerProtocol=markerBatchExpected?'aggregate':'per-marker';
-            }
+            result.telemetry.markers=markers;
             result.telemetry.accessPositions=accessPositions;
           }
           if (rmw) {
-            assert(hasMemory && markerCountTotal===1 && (!trackOperations || accessPositions.length===2));
+            assert(hasMemory && markers.length===1 && (!trackOperations || accessPositions.length===2));
             if (!generalExternal) {
               assert(operations.has('AddWithFlags') || operations.has('SubWithFlags'));
               for (const name of operations) assert(rmwIR.has(name),'unsupported RMW IR: '+name);
@@ -397,9 +322,6 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         wantTailChain=false;
         wantBranchPage=false;
         input=result=undefined;
-        markerBatchExpected=false;
-        markerBatchReceived=false;
-        coldDecline=undefined;
       }
     },
     close() {
@@ -409,29 +331,20 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
         e.WafexCloseCompiler();
       }
     },
-    getLastDecodedBytes() {
-      if (closed || typeof e.WafexGetLastDecodedBytes !== 'function') return 0;
-      return e.WafexGetLastDecodedBytes() >>> 0;
-    },
-    stageBranchPage(pageBase, pageBytes) {
+    stageBranchPage(base, page) {
       assert(!closed && !busy && typeof e.WafexBranchPageControl === 'function');
-      assert(typeof pageBase === 'bigint' && (pageBase & 4095n) === 0n && pageBase < (1n<<47n));
-      assert(pageBytes instanceof Uint8Array && pageBytes.length > 0 && pageBytes.length <= 4096);
-      const ptr = Number(e.WafexBranchPageControl(1, pageBase, pageBytes.length));
-      assert(ptr > 0, 'WafexBranchPageControl(stage) rejected page2');
-      bytes(ptr, pageBytes.length).set(pageBytes);
-    },
-    getUsedBranchPage() {
-      if (closed || typeof e.WafexBranchPageControl !== 'function') return 0n;
-      return e.WafexBranchPageControl(2, 0n, 0);
-    },
-    getBranchPageSpan() {
-      if (closed || typeof e.WafexBranchPageControl !== 'function') return {minOffset:0,length:0};
-      const packed = e.WafexBranchPageControl(3, 0n, 0);
-      return {minOffset:Number(packed>>32n),length:Number(packed&0xffffffffn)};
+      assert(typeof base === 'bigint' && base > 0n && base < (1n<<47n) && !(base & 4095n));
+      assert(page instanceof Uint8Array && page.length === 4096);
+      const ptr = Number(e.WafexBranchPageControl(1, base, page.length));
+      assert(ptr > 0, 'compiler rejected the second branch page');
+      bytes(ptr, page.length).set(page);
     },
     clearBranchPage() {
       if (!closed && typeof e.WafexBranchPageControl === 'function') e.WafexBranchPageControl(4, 0n, 0);
+    },
+    getLastDecodedBytes() {
+      if (closed || typeof e.WafexGetLastDecodedBytes !== 'function') return 0;
+      return e.WafexGetLastDecodedBytes() >>> 0;
     }
   };
   if (warmup) {
@@ -442,6 +355,9 @@ export async function createSnapshotCompiler(module, {dispatch=false,externalMM=
   return api;
 }
 
+// Keep the two kinds of page request separate. A straddling instruction
+// requires another fetch (-1). Tracing a branch target is speculative (5):
+// only the dispatcher may resolve it and decide whether it can be cached.
 export function createSnapshotImports(compiler, getMemory, {traceBranches=true}={}) {
   // The memory32 artifact retains i64 pointer parameters in its host ABI.
   const offset = value => typeof value === 'bigint' ? Number(value) : value >>> 0;
