@@ -1,0 +1,18 @@
+{
+  "wafex": {
+    "commit": "73a543a81fd76d20a3bf793a4cf81da4fc7c4c26",
+    "directory": "runtime",
+    "files": {
+      "snapshot-block.mjs": "1fce181f88a965c4fc78f8a1d661b565623aa84427d026348eb38ffc1c4aa820",
+      "snapshot-compiler.mjs": "3b312ab3c3a872aec8a4e9554342b19e0bab13a5769e4c093b5dd8b5e7319cd6",
+      "fastmem-helpers-wasm.mjs": "c5ff069e49ab2ea7ae4d1549acc9585f2dbd8c2315a7313eaabcbe74ac7df20a"
+    }
+  },
+  "kwfex": {
+    "commit": "9bac7d1781b719be125b20f87ed99745c3e4832c",
+    "directory": "backends/wafex/wasm",
+    "files": {
+      "slot_host.mjs": "36ad7ee6d12ce0f1c8cc2ca1914fbec07cce19b3fa203357344bd9696fb04a9a"
+    }
+  }
+}

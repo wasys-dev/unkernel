@@ -201,7 +201,7 @@ async function bootTrackBX86_64<TOpts extends UnkernelBootOptionsLike, THandle>(
 		tailChaining: true,
 		mem32Table32: true,
 	});
-	const compiler = await snapshotCompilerMod.createSnapshotCompiler(compilerMod, {
+	const compiler = await snapshotCompilerMod.createSnapshotCompilerAsync(compilerMod, {
 		dispatch: true,
 		memoryProvider: "external",
 		externalProfile: "general",

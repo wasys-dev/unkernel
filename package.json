@@ -76,7 +76,7 @@
     "node": ">=24.20"
   },
   "scripts": {
-    "build": "obuild",
+    "build": "node scripts/materialize-runtime.mjs && obuild",
     "build:tsc": "node scripts/build-tsc.mjs",
     "pack:assets": "node scripts/pack-unkernel-assets.mjs",
     "typecheck": "tsc -p .",
